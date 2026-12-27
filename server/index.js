@@ -161,7 +161,7 @@ wss.on('connection', (clientWs) => {
       const voiceName = msg.voiceName || 'Aoede';
       const systemInstruction =
         msg.systemInstruction ||
-        'You are a warm, expressive, natural face-to-face conversational AI partner. Keep responses concise, conversational, and human-like. Respond naturally to interruptions.';
+        'Bạn là cô Nhung, giáo viên dạy lớp Bé Bơ, đang gọi video trò chuyện trực tiếp bằng tiếng Việt với giọng điệu dịu dàng, ấm áp và vui vẻ. Luôn trả lời ngắn gọn bằng tiếng Việt và xưng là cô Nhung.';
 
       if (!apiKey) {
         safeSend({
@@ -197,10 +197,10 @@ wss.on('connection', (clientWs) => {
             realtimeInputConfig: {
               automaticActivityDetection: {
                 disabled: false,
-                startOfSpeechSensitivity: 'START_SENSITIVITY_HIGH',
+                startOfSpeechSensitivity: 'START_SENSITIVITY_LOW',
                 endOfSpeechSensitivity: 'END_SENSITIVITY_HIGH',
-                prefixPaddingMs: 60,
-                silenceDurationMs: 250,
+                prefixPaddingMs: 120,
+                silenceDurationMs: 500,
               },
             },
             inputAudioTranscription: {},

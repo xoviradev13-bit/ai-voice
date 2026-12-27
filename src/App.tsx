@@ -68,6 +68,7 @@ export default function App() {
   const simliAudioRef = useRef<HTMLAudioElement | null>(null);
   const simliClientRef = useRef<SimliClient | null>(null);
   const isFirstTurnAudioRef = useRef(true);
+  const simliPendingBytesRef = useRef<Uint8Array>(new Uint8Array(0));
   const lastSpeechAtRef = useRef<number>(0);
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
@@ -134,6 +135,8 @@ export default function App() {
       void simliClientRef.current.stop();
       simliClientRef.current = null;
     }
+    simliPendingBytesRef.current = new Uint8Array(0);
+    isFirstTurnAudioRef.current = true;
     playerRef.current.interrupt();
     setSimliActive(false);
     setTavusUrl(null);
@@ -178,9 +181,19 @@ export default function App() {
             if (content?.interrupted) {
               playerRef.current.interrupt();
               simliClientRef.current?.ClearBuffer();
+              simliPendingBytesRef.current = new Uint8Array(0);
               isFirstTurnAudioRef.current = true;
             }
             if (content?.turnComplete) {
+              // Flush any remaining buffered PCM16 audio for Simli at end of turn
+              if (simliClientRef.current && simliPendingBytesRef.current.length > 0) {
+                if (isFirstTurnAudioRef.current) {
+                  simliClientRef.current.sendAudioDataImmediate(simliPendingBytesRef.current);
+                } else {
+                  simliClientRef.current.sendAudioData(simliPendingBytesRef.current);
+                }
+                simliPendingBytesRef.current = new Uint8Array(0);
+              }
               isFirstTurnAudioRef.current = true;
             }
             if (content?.inputTranscription?.text) {
@@ -199,12 +212,25 @@ export default function App() {
                 }
                 if (simliClientRef.current) {
                   const pcm16k = resamplePCM16Base64_24kTo16k(part.inlineData.data);
-                  if (isFirstTurnAudioRef.current) {
-                    isFirstTurnAudioRef.current = false;
-                    simliClientRef.current.sendAudioDataImmediate(pcm16k);
-                  } else {
-                    simliClientRef.current.sendAudioData(pcm16k);
+                  const prev = simliPendingBytesRef.current;
+                  const merged = new Uint8Array(prev.length + pcm16k.length);
+                  merged.set(prev, 0);
+                  merged.set(pcm16k, prev.length);
+
+                  // Send steady ~4000-byte (125ms) chunks to Simli to prevent jitter/stutter
+                  const CHUNK_BYTES = 4000;
+                  let offset = 0;
+                  while (merged.length - offset >= CHUNK_BYTES) {
+                    const chunk = merged.slice(offset, offset + CHUNK_BYTES);
+                    offset += CHUNK_BYTES;
+                    if (isFirstTurnAudioRef.current) {
+                      isFirstTurnAudioRef.current = false;
+                      simliClientRef.current.sendAudioDataImmediate(chunk);
+                    } else {
+                      simliClientRef.current.sendAudioData(chunk);
+                    }
                   }
+                  simliPendingBytesRef.current = merged.slice(offset);
                 } else {
                   isFirstTurnAudioRef.current = false;
                   playerRef.current.enqueueBase64PCM(part.inlineData.data);
@@ -230,7 +256,11 @@ export default function App() {
       });
 
       const mediaPromise = navigator.mediaDevices.getUserMedia({
-        audio: { echoCancellation: true, noiseSuppression: true },
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
         video: camEnabled ? { width: 640, height: 360 } : false,
       });
 
@@ -279,6 +309,14 @@ export default function App() {
       setStatus('live');
       appendTranscript('system', `${persona.name} is live. Start speaking naturally.`);
       void startMediaStreaming(ws, stream);
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send(
+          JSON.stringify({
+            type: 'text',
+            text: 'Chào bạn! Hãy chào thật vui vẻ và tự giới thiệu ngắn gọn bằng tiếng Việt rằng bạn là cô Nhung, giáo viên dạy lớp Bé Bơ.',
+          }),
+        );
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to start live session.');
       setStatus('error');

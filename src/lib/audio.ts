@@ -95,7 +95,7 @@ export class AudioStreamPlayer {
 
     const now = ctx.currentTime;
     if (this.nextTime < now) {
-      this.nextTime = now + 0.005;
+      this.nextTime = now + 0.04;
     }
     source.start(this.nextTime);
     this.nextTime += audioBuffer.duration;
