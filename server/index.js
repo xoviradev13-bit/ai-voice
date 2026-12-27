@@ -6,7 +6,7 @@ import path from 'path';
 import fs from 'fs';
 import { fileURLToPath } from 'url';
 import { WebSocketServer, WebSocket } from 'ws';
-import { generateSimliSessionToken, generateIceServers } from 'simli-client';
+import { generateSimliSessionToken } from 'simli-client';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -56,23 +56,19 @@ app.post('/api/avatar/session', async (req, res) => {
           error: 'SIMLI_API_KEY and SIMLI_FACE_ID are required for Simli.',
         });
       }
-      const [tokenData, iceServers] = await Promise.all([
-        generateSimliSessionToken({
-          apiKey,
-          config: {
-            faceId,
-            handleSilence: true,
-            maxSessionLength: 600,
-            maxIdleTime: 120,
-          },
-        }),
-        generateIceServers(apiKey).catch(() => null),
-      ]);
+      const tokenData = await generateSimliSessionToken({
+        apiKey,
+        config: {
+          faceId,
+          handleSilence: true,
+          maxSessionLength: 600,
+          maxIdleTime: 120,
+        },
+      });
       return res.json({
         provider: 'simli',
         session_token: tokenData.session_token,
         warnings: tokenData.warnings,
-        iceServers,
       });
     }
 
@@ -161,7 +157,7 @@ wss.on('connection', (clientWs) => {
       const voiceName = msg.voiceName || 'Aoede';
       const systemInstruction =
         msg.systemInstruction ||
-        'Bạn là cô Nhung, giáo viên dạy lớp Bé Bơ, đang gọi video trò chuyện trực tiếp bằng tiếng Việt với giọng điệu dịu dàng, ấm áp và vui vẻ. Luôn trả lời ngắn gọn bằng tiếng Việt và xưng là cô Nhung.';
+        'Bạn là cô Hoài, giáo viên dạy lớp Bé Bơ, đang gọi video trò chuyện trực tiếp bằng tiếng Việt với giọng điệu dịu dàng, ấm áp và vui vẻ. Luôn trả lời ngắn gọn bằng tiếng Việt và xưng là cô Hoài.';
 
       if (!apiKey) {
         safeSend({

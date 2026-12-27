@@ -282,12 +282,20 @@ export default function App() {
             avatarSession.iceServers ?? null,
             LogLevel.ERROR,
           );
-          simliClientRef.current = client;
           client.on('stop', () => {
             setSimliActive(false);
           });
-          await client.start();
-          setSimliActive(true);
+          // Connect Simli WebRTC in the background so mic + Gemini voice go live immediately
+          void client
+            .start()
+            .then(() => {
+              simliClientRef.current = client;
+              setSimliActive(true);
+            })
+            .catch((err) => {
+              console.error('[Simli] background start failed:', err);
+              setSimliActive(false);
+            });
         }
         if (avatarSession.message) {
           appendTranscript('system', avatarSession.message);
@@ -295,16 +303,14 @@ export default function App() {
         return 'ok' as const;
       })();
 
-      const [stream, avatarMode] = await Promise.all([mediaPromise, avatarPromise, geminiReadyPromise]);
+      // Start mic/cam + Gemini Live immediately; don't wait 4s for Simli LiveKit handshake
+      const [stream] = await Promise.all([mediaPromise, geminiReadyPromise]);
       mediaStreamRef.current = stream;
       if (localVideoRef.current) {
         localVideoRef.current.srcObject = stream;
       }
 
-      if (avatarMode === 'tavus') {
-        setStatus('live');
-        return;
-      }
+      void avatarPromise;
 
       setStatus('live');
       appendTranscript('system', `${persona.name} is live. Start speaking naturally.`);
