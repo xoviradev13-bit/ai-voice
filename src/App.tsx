@@ -9,6 +9,8 @@ import {
   Settings,
   Send,
   MessageSquare,
+  Sparkles,
+  Camera,
 } from 'lucide-react';
 import { SimliClient, LogLevel } from 'simli-client';
 import {
@@ -37,14 +39,14 @@ const DEFAULT_SETTINGS: UserSettings = {
 };
 
 export default function App() {
-  const [persona] = useState<Persona>(PERSONAS[0]);
+  const [persona, setPersona] = useState<Persona>(PERSONAS[0]);
   const [status, setStatus] = useState<CallStatus>('idle');
   const [error, setError] = useState<string | null>(null);
   const [micEnabled, setMicEnabled] = useState(true);
   const [camEnabled, setCamEnabled] = useState(true);
   const micEnabledRef = useRef(true);
   const camEnabledRef = useRef(true);
-  const [showTranscript, setShowTranscript] = useState(false);
+  const [showTranscript, setShowTranscript] = useState(true);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settings, setSettings] = useState<UserSettings>(DEFAULT_SETTINGS);
   const [serverConfig, setServerConfig] = useState<ServerConfig | null>(null);
@@ -56,7 +58,7 @@ export default function App() {
     {
       id: 'welcome',
       speaker: 'system',
-      text: 'Choose a persona and click Start Call to begin a real-time Gemini Live conversation.',
+      text: 'Chọn thầy/cô ở thanh phía trên và bấm "Bắt đầu học" để trò chuyện trực tiếp cùng em Huyền.',
       timestamp: Date.now(),
     },
   ]);
@@ -67,6 +69,7 @@ export default function App() {
   const simliVideoRef = useRef<HTMLVideoElement | null>(null);
   const simliAudioRef = useRef<HTMLAudioElement | null>(null);
   const simliClientRef = useRef<SimliClient | null>(null);
+  const callIdRef = useRef(0);
   const isFirstTurnAudioRef = useRef(true);
   const simliPendingBytesRef = useRef<Uint8Array>(new Uint8Array(0));
   const lastSpeechAtRef = useRef<number>(0);
@@ -111,6 +114,7 @@ export default function App() {
   }, []);
 
   const stopCall = useCallback(() => {
+    callIdRef.current += 1;
     if (videoTimerRef.current) {
       window.clearInterval(videoTimerRef.current);
       videoTimerRef.current = null;
@@ -127,13 +131,24 @@ export default function App() {
       mediaStreamRef.current.getTracks().forEach((t) => t.stop());
       mediaStreamRef.current = null;
     }
+    if (localVideoRef.current) {
+      localVideoRef.current.srcObject = null;
+    }
     if (wsRef.current) {
       wsRef.current.close();
       wsRef.current = null;
     }
     if (simliClientRef.current) {
-      void simliClientRef.current.stop();
+      const oldClient = simliClientRef.current;
       simliClientRef.current = null;
+      void oldClient.stop();
+    }
+    if (simliVideoRef.current) {
+      simliVideoRef.current.srcObject = null;
+      simliVideoRef.current.load();
+    }
+    if (simliAudioRef.current) {
+      simliAudioRef.current.srcObject = null;
     }
     simliPendingBytesRef.current = new Uint8Array(0);
     isFirstTurnAudioRef.current = true;
@@ -146,8 +161,10 @@ export default function App() {
   useEffect(() => stopCall, [stopCall]);
 
   const startCall = async () => {
+    const currentCallId = ++callIdRef.current;
     setError(null);
     setStatus('connecting');
+    setSimliActive(false);
 
     try {
       const protocol = window.location.protocol === 'https:' ? 'wss' : 'ws';
@@ -168,6 +185,7 @@ export default function App() {
         };
 
         ws.onmessage = (event) => {
+          if (callIdRef.current !== currentCallId) return;
           const msg = JSON.parse(event.data);
           if (msg.type === 'ready') {
             resolve();
@@ -265,7 +283,7 @@ export default function App() {
       });
 
       const avatarPromise = (async () => {
-        const avatarSession = await createAvatarSession(settings);
+        const avatarSession = await createAvatarSession(settings, persona.simliFaceId);
         if (avatarSession.provider === 'tavus' && avatarSession.conversationUrl) {
           setTavusUrl(avatarSession.conversationUrl);
           appendTranscript('system', 'Connected to Tavus photorealistic video conversation.');
@@ -283,18 +301,30 @@ export default function App() {
             LogLevel.ERROR,
           );
           client.on('stop', () => {
-            setSimliActive(false);
+            if (callIdRef.current === currentCallId) {
+              setSimliActive(false);
+            }
           });
           // Connect Simli WebRTC in the background so mic + Gemini voice go live immediately
           void client
             .start()
             .then(() => {
+              if (callIdRef.current !== currentCallId) {
+                void client.stop();
+                return;
+              }
+              // Stop local fallback audio immediately so it never overlaps Simli WebRTC audio
+              playerRef.current.interrupt();
+              simliPendingBytesRef.current = new Uint8Array(0);
+              isFirstTurnAudioRef.current = true;
               simliClientRef.current = client;
               setSimliActive(true);
             })
             .catch((err) => {
               console.error('[Simli] background start failed:', err);
-              setSimliActive(false);
+              if (callIdRef.current === currentCallId) {
+                setSimliActive(false);
+              }
             });
         }
         if (avatarSession.message) {
@@ -319,7 +349,7 @@ export default function App() {
         ws.send(
           JSON.stringify({
             type: 'text',
-            text: 'Chào bạn! Hãy chào thật vui vẻ và tự giới thiệu ngắn gọn bằng tiếng Việt rằng bạn là cô Hoài, giáo viên dạy lớp Bé Bơ.',
+            text: persona.greeting,
           }),
         );
       }
@@ -453,15 +483,39 @@ export default function App() {
 
   const getAudioLevel = useCallback(() => playerRef.current.getLevel(), []);
 
+  const appStyle = {
+    '--accent': persona.accent,
+    '--accent-secondary': persona.secondary,
+  } as React.CSSProperties;
+
   return (
-    <div className="app-shell">
+    <div className="app-shell" style={appStyle}>
       <header className="top-bar">
         <div className="brand">
           <span className={`brand-dot ${status}`} />
           <span>Realistic Voice{latencyMs !== null && status === 'live' ? ` · ${latencyMs}ms` : ''}</span>
         </div>
 
-        <button className="icon-btn" onClick={() => setSettingsOpen(true)} aria-label="Settings">
+        <div className="persona-pills" role="tablist" aria-label="Chọn giáo viên">
+          {PERSONAS.map((p) => (
+            <button
+              key={p.id}
+              type="button"
+              role="tab"
+              aria-selected={p.id === persona.id}
+              className={`persona-pill ${p.id === persona.id ? 'active' : ''}`}
+              onClick={() => setPersona(p)}
+              disabled={status === 'live' || status === 'connecting'}
+              title={p.role}
+            >
+              <span className="persona-dot" style={{ background: p.accent }} />
+              <span>{p.name}</span>
+              <span className="persona-subject">{p.subject}</span>
+            </button>
+          ))}
+        </div>
+
+        <button className="icon-btn" onClick={() => setSettingsOpen(true)} aria-label="Cài đặt">
           <Settings size={18} />
         </button>
       </header>
@@ -470,10 +524,28 @@ export default function App() {
 
       <main className="stage">
         <div className="video-grid">
-          <div className="video-frame">
+          {/* Left Hero Frame: Teacher Avatar */}
+          <div className="video-frame teacher-frame">
+            <div className="teacher-badge-top">
+              <span className="teacher-badge-name">{persona.name}</span>
+              <span className="teacher-badge-subject">{persona.subject}</span>
+            </div>
+
+            <div className={`live-pill ${status}`}>
+              <span className={`brand-dot ${status}`} />
+              <span>
+                {status === 'live'
+                  ? 'Đang học trực tiếp'
+                  : status === 'connecting'
+                    ? 'Đang kết nối...'
+                    : 'Sẵn sàng'}
+              </span>
+            </div>
+
             <video
               ref={simliVideoRef}
               autoPlay
+              muted
               playsInline
               className="simli-video"
               style={{ display: simliActive ? 'block' : 'none' }}
@@ -487,66 +559,109 @@ export default function App() {
                 className="tavus-frame"
                 allow="camera; microphone; autoplay; display-capture"
               />
+            ) : !simliActive && status === 'idle' ? (
+              <div className="teacher-poster">
+                <picture key={persona.id}>
+                  <source srcSet={`/images/${persona.simliFaceId}.avif`} type="image/avif" />
+                  <img
+                    src={`/images/${persona.simliFaceId}.png`}
+                    alt={persona.name}
+                    className="teacher-poster-img"
+                  />
+                </picture>
+                <div className="teacher-poster-scrim" />
+                <div className="persona-meta">
+                  <div className="persona-name">{persona.name}</div>
+                  <div className="persona-role">{persona.role}</div>
+                  <div className="persona-tagline">{persona.tagline}</div>
+                  <div className="status-badge">Bấm &quot;Bắt đầu học&quot; để gặp giáo viên</div>
+                </div>
+              </div>
             ) : !simliActive ? (
               <div className="avatar-stage">
                 <ReactiveAvatar persona={persona} getAudioLevel={getAudioLevel} isLive={status === 'live'} />
                 <div className="persona-meta">
                   <div className="persona-name">{persona.name}</div>
                   <div className="persona-role">{persona.role}</div>
+                  <div className="persona-tagline">{persona.tagline}</div>
                   <div className="status-badge">
                     {status === 'live'
-                      ? 'Live · Full-duplex Gemini Audio'
+                      ? 'Đang trò chuyện · Hình ảnh đang tải...'
                       : status === 'connecting'
-                        ? 'Connecting...'
-                        : 'Ready to call'}
+                        ? 'Đang kết nối với giáo viên...'
+                        : 'Bấm "Bắt đầu học" để gặp giáo viên'}
                   </div>
                 </div>
               </div>
             ) : null}
-
-            <span className="frame-label">
-              {persona.name} {status === 'live' ? '· Live' : ''}
-            </span>
           </div>
 
-          <div className="video-frame">
-            <video ref={localVideoRef} autoPlay muted playsInline className="user-video" />
-            <span className="frame-label">You {camEnabled ? '' : '(Cam off)'}</span>
+          {/* Right Column: Student Camera + Live Transcript / Tips */}
+          <div className="side-column">
+            <div className="video-frame student-frame">
+              <video ref={localVideoRef} autoPlay muted playsInline className="user-video" />
+              {status === 'idle' && (
+                <div className="student-placeholder">
+                  <Camera size={24} />
+                  <span>Camera của em Huyền</span>
+                </div>
+              )}
+              <span className="frame-label">Em Huyền {camEnabled ? '' : '(Tắt cam)'}</span>
+            </div>
+
+            {showTranscript ? (
+              <aside className="study-card">
+                <div className="transcript-header">
+                  <span>Hội thoại trực tiếp</span>
+                  <span>{persona.subject}</span>
+                </div>
+                <div className="transcript-list">
+                  {transcript.map((item) => (
+                    <div key={item.id} className={`msg-row ${item.speaker}`}>
+                      {item.speaker !== 'system' && (
+                        <span className="msg-speaker">{item.speaker === 'ai' ? persona.name : 'Em Huyền'}</span>
+                      )}
+                      <span className="msg-text">{item.text}</span>
+                    </div>
+                  ))}
+                </div>
+                <div className="transcript-input">
+                  <input
+                    type="text"
+                    placeholder="Gõ câu hỏi cho thầy/cô..."
+                    value={textInput}
+                    onChange={(e) => setTextInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') sendText();
+                    }}
+                  />
+                  <button className="icon-btn" onClick={sendText} aria-label="Gửi tin nhắn">
+                    <Send size={15} />
+                  </button>
+                </div>
+              </aside>
+            ) : (
+              <div className="study-card">
+                <div className="tips-body">
+                  <div>
+                    <div className="tips-title">{persona.role}</div>
+                    <div className="tips-desc">{persona.tagline}</div>
+                  </div>
+                  <div className="tips-list">
+                    <div className="tip-item">
+                      <Sparkles size={14} color={persona.accent} />
+                      <span>Nói trực tiếp hoặc giơ bài tập trước camera để hỏi.</span>
+                    </div>
+                    <div className="tip-item">
+                      <MessageSquare size={14} color={persona.accent} />
+                      <span>Bấm nút tin nhắn bên dưới để xem phụ đề hội thoại.</span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )}
           </div>
         </div>
-
-        {showTranscript && (
-          <aside className="transcript-panel">
-            <div className="transcript-header">
-              <span>Live Transcript</span>
-              <span>{settings.avatarProvider === 'none' ? 'Reactive Portrait' : settings.avatarProvider}</span>
-            </div>
-            <div className="transcript-list">
-              {transcript.map((item) => (
-                <div key={item.id} className={`msg-row ${item.speaker}`}>
-                  {item.speaker !== 'system' && (
-                    <span className="msg-speaker">{item.speaker === 'ai' ? persona.name : 'You'}</span>
-                  )}
-                  <span className="msg-text">{item.text}</span>
-                </div>
-              ))}
-            </div>
-            <div className="transcript-input">
-              <input
-                type="text"
-                placeholder="Type a message..."
-                value={textInput}
-                onChange={(e) => setTextInput(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') sendText();
-                }}
-              />
-              <button className="icon-btn" onClick={sendText} aria-label="Send message">
-                <Send size={15} />
-              </button>
-            </div>
-          </aside>
-        )}
       </main>
 
       <div className="dock-wrap">
@@ -554,7 +669,8 @@ export default function App() {
           <button
             className={`dock-btn ${!micEnabled ? 'off' : ''}`}
             onClick={toggleMic}
-            aria-label="Toggle microphone"
+            aria-label="Bật/tắt micro"
+            title="Bật/tắt micro"
           >
             {micEnabled ? <Mic size={20} /> : <MicOff size={20} />}
           </button>
@@ -562,7 +678,8 @@ export default function App() {
           <button
             className={`dock-btn ${!camEnabled ? 'off' : ''}`}
             onClick={toggleCam}
-            aria-label="Toggle camera"
+            aria-label="Bật/tắt camera"
+            title="Bật/tắt camera"
           >
             {camEnabled ? <Video size={20} /> : <VideoOff size={20} />}
           </button>
@@ -570,19 +687,20 @@ export default function App() {
           {status === 'live' ? (
             <button className="call-btn hangup" onClick={stopCall}>
               <PhoneOff size={18} />
-              <span>End Call</span>
+              <span>Kết thúc</span>
             </button>
           ) : (
             <button className="call-btn" onClick={startCall} disabled={status === 'connecting'}>
               <Phone size={18} />
-              <span>{status === 'connecting' ? 'Connecting...' : 'Start Call'}</span>
+              <span>{status === 'connecting' ? 'Đang kết nối...' : 'Bắt đầu học'}</span>
             </button>
           )}
 
           <button
-            className="dock-btn"
+            className={`dock-btn ${showTranscript ? 'active' : ''}`}
             onClick={() => setShowTranscript((v) => !v)}
-            aria-label="Toggle transcript"
+            aria-label="Bật/tắt hội thoại"
+            title="Bật/tắt hội thoại"
           >
             <MessageSquare size={20} />
           </button>
@@ -592,9 +710,13 @@ export default function App() {
       <SettingsModal
         open={settingsOpen}
         onClose={() => setSettingsOpen(false)}
-        settings={settings}
-        onChange={setSettings}
-        serverConfig={serverConfig}
+        personas={PERSONAS}
+        selectedPersona={persona}
+        onSelectPersona={(p) => {
+          setPersona(p);
+          setSettings((prev) => ({ ...prev, simliFaceId: '' }));
+        }}
+        callActive={status === 'live' || status === 'connecting'}
       />
     </div>
   );

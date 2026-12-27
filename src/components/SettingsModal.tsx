@@ -1,136 +1,74 @@
 import { X } from 'lucide-react';
-import type { AvatarProvider, ServerConfig, UserSettings } from '../types';
+import type { Persona } from '../types';
 
 type Props = {
   open: boolean;
   onClose: () => void;
-  settings: UserSettings;
-  onChange: (next: UserSettings) => void;
-  serverConfig: ServerConfig | null;
+  personas: Persona[];
+  selectedPersona: Persona;
+  onSelectPersona: (persona: Persona) => void;
+  callActive: boolean;
 };
 
-export function SettingsModal({ open, onClose, settings, onChange, serverConfig }: Props) {
+export function SettingsModal({
+  open,
+  onClose,
+  personas,
+  selectedPersona,
+  onSelectPersona,
+  callActive,
+}: Props) {
   if (!open) return null;
-
-  const update = <K extends keyof UserSettings>(key: K, value: UserSettings[K]) => {
-    onChange({ ...settings, [key]: value });
-  };
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
       <div className="modal-card" onClick={(e) => e.stopPropagation()}>
         <div className="modal-header">
-          <h2>Live AI &amp; Avatar Settings</h2>
-          <button className="icon-btn" onClick={onClose} aria-label="Close settings">
+          <h2>Chọn giáo viên</h2>
+          <button className="icon-btn" onClick={onClose} aria-label="Đóng">
             <X size={18} />
           </button>
         </div>
 
-        <p className="modal-hint">
-          Server status: Gemini Live is{' '}
-          <strong>{serverConfig?.geminiConfigured ? 'configured in .env' : 'not set in .env'}</strong>.
-          You can paste keys here for local testing or add them to your <code>.env</code> file.
-        </p>
-
         <div className="field">
-          <label>Gemini API Key (optional override)</label>
-          <input
-            type="password"
-            placeholder="AIza..."
-            value={settings.geminiApiKey}
-            onChange={(e) => update('geminiApiKey', e.target.value)}
-          />
+          <label>
+            Chọn thầy/cô &amp; avatar {callActive ? '(tắt cuộc gọi để đổi)' : ''}
+          </label>
+          <div className="teacher-picker-grid">
+            {personas.map((p) => {
+              const active = p.id === selectedPersona.id;
+              return (
+                <button
+                  key={p.id}
+                  type="button"
+                  disabled={callActive}
+                  className={`teacher-picker-card ${active ? 'active' : ''}`}
+                  style={{ '--card-accent': p.accent } as React.CSSProperties}
+                  onClick={() => {
+                    onSelectPersona(p);
+                    onClose();
+                  }}
+                >
+                  <picture>
+                    <source srcSet={`/images/${p.simliFaceId}.avif`} type="image/avif" />
+                    <img
+                      src={`/images/${p.simliFaceId}.png`}
+                      alt={p.name}
+                      className="teacher-picker-img"
+                    />
+                  </picture>
+                  <div className="teacher-picker-info">
+                    <span className="teacher-picker-name">{p.name}</span>
+                    <span className="teacher-picker-subject">{p.subject}</span>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
         </div>
-
-        <div className="field">
-          <label>Gemini Live Model</label>
-          <input
-            type="text"
-            value={settings.model}
-            onChange={(e) => update('model', e.target.value)}
-          />
-        </div>
-
-        <div className="field">
-          <label>Photorealistic Video Avatar Provider</label>
-          <select
-            value={settings.avatarProvider}
-            onChange={(e) => update('avatarProvider', e.target.value as AvatarProvider)}
-          >
-            <option value="none">Built-in Reactive Portrait (no extra key)</option>
-            <option value="simli">Simli (low-latency PCM16 lip-sync)</option>
-            <option value="heygen">HeyGen Streaming Avatar</option>
-            <option value="tavus">Tavus Conversational Video</option>
-          </select>
-        </div>
-
-        {settings.avatarProvider === 'simli' && (
-          <>
-            <div className="field">
-              <label>Simli API Key</label>
-              <input
-                type="password"
-                placeholder="simli_..."
-                value={settings.simliApiKey}
-                onChange={(e) => update('simliApiKey', e.target.value)}
-              />
-            </div>
-            <div className="field">
-              <label>Simli Face ID</label>
-              <input
-                type="text"
-                placeholder="tmp9i8bbq7c"
-                value={settings.simliFaceId}
-                onChange={(e) => update('simliFaceId', e.target.value)}
-              />
-            </div>
-          </>
-        )}
-
-        {settings.avatarProvider === 'heygen' && (
-          <>
-            <div className="field">
-              <label>HeyGen API Key</label>
-              <input
-                type="password"
-                value={settings.heygenApiKey}
-                onChange={(e) => update('heygenApiKey', e.target.value)}
-              />
-            </div>
-            <div className="field">
-              <label>HeyGen Avatar ID</label>
-              <input
-                type="text"
-                value={settings.heygenAvatarId}
-                onChange={(e) => update('heygenAvatarId', e.target.value)}
-              />
-            </div>
-          </>
-        )}
-
-        {settings.avatarProvider === 'tavus' && (
-          <>
-            <div className="field">
-              <label>Tavus API Key</label>
-              <input
-                type="password"
-                value={settings.tavusApiKey}
-                onChange={(e) => update('tavusApiKey', e.target.value)}
-              />
-            </div>
-            <div className="field">
-              <label>Tavus Replica ID</label>
-              <input
-                type="text"
-                value={settings.tavusReplicaId}
-                onChange={(e) => update('tavusReplicaId', e.target.value)}
-              />
-            </div>
-          </>
-        )}
 
         <button className="primary-btn" onClick={onClose}>
-          Save &amp; Close
+          Đóng
         </button>
       </div>
     </div>

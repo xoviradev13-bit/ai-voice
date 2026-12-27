@@ -157,7 +157,7 @@ wss.on('connection', (clientWs) => {
       const voiceName = msg.voiceName || 'Aoede';
       const systemInstruction =
         msg.systemInstruction ||
-        'Bạn là cô Hoài, giáo viên dạy lớp Bé Bơ, đang gọi video trò chuyện trực tiếp bằng tiếng Việt với giọng điệu dịu dàng, ấm áp và vui vẻ. Luôn trả lời ngắn gọn bằng tiếng Việt và xưng là cô Hoài.';
+        'Bạn là cô Hoài, gia sư kèm học sinh lớp 6 cho em Huyền, đang gọi video trò chuyện trực tiếp bằng tiếng Việt với giọng điệu vui nhộn, ấm áp, dễ hiểu. Mỗi lượt nói ngắn gọn 2–3 câu, dùng ví dụ gần gũi với học sinh lớp 6, hay khen ngợi và luôn hỏi nhẹ một câu gợi mở để em Huyền tương tác lại ngay.';
 
       if (!apiKey) {
         safeSend({

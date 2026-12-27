@@ -9,7 +9,10 @@ export type AvatarSessionResult = {
   message?: string;
 };
 
-export async function createAvatarSession(settings: UserSettings): Promise<AvatarSessionResult> {
+export async function createAvatarSession(
+  settings: UserSettings,
+  faceIdOverride?: string,
+): Promise<AvatarSessionResult> {
   if (settings.avatarProvider === 'none') {
     return {
       provider: 'none',
@@ -24,7 +27,7 @@ export async function createAvatarSession(settings: UserSettings): Promise<Avata
     body: JSON.stringify({
       provider: settings.avatarProvider,
       simliApiKey: settings.simliApiKey || undefined,
-      faceId: settings.simliFaceId || undefined,
+      faceId: settings.simliFaceId || faceIdOverride || undefined,
       heygenApiKey: settings.heygenApiKey || undefined,
       avatarId: settings.heygenAvatarId || undefined,
       tavusApiKey: settings.tavusApiKey || undefined,
