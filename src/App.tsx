@@ -319,7 +319,7 @@ export default function App() {
         ws.send(
           JSON.stringify({
             type: 'text',
-            text: 'Chào bạn! Hãy chào thật vui vẻ và tự giới thiệu ngắn gọn bằng tiếng Việt rằng bạn là cô Nhung, giáo viên dạy lớp Bé Bơ.',
+            text: 'Chào bạn! Hãy chào thật vui vẻ và tự giới thiệu ngắn gọn bằng tiếng Việt rằng bạn là cô Hoài, giáo viên dạy lớp Bé Bơ.',
           }),
         );
       }
