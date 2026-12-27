@@ -6,6 +6,7 @@ import path from 'path';
 import fs from 'fs';
 import { fileURLToPath } from 'url';
 import { WebSocketServer, WebSocket } from 'ws';
+import { generateSimliSessionToken, generateIceServers } from 'simli-client';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -13,7 +14,7 @@ const DIST_DIR = path.resolve(__dirname, '../dist');
 
 const PORT = Number(process.env.PORT || 3001);
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY || '';
-const GEMINI_LIVE_MODEL = process.env.GEMINI_LIVE_MODEL || 'gemini-2.0-flash-exp';
+const GEMINI_LIVE_MODEL = process.env.GEMINI_LIVE_MODEL || 'gemini-3.1-flash-live-preview';
 const AVATAR_PROVIDER = (process.env.AVATAR_PROVIDER || 'none').toLowerCase();
 
 const app = express();
@@ -55,24 +56,24 @@ app.post('/api/avatar/session', async (req, res) => {
           error: 'SIMLI_API_KEY and SIMLI_FACE_ID are required for Simli.',
         });
       }
-      // Request a short-lived Simli session token
-      const response = await fetch('https://api.simli.ai/startAudioToVideoSession', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          faceId,
+      const [tokenData, iceServers] = await Promise.all([
+        generateSimliSessionToken({
           apiKey,
-          handleSilence: true,
-          maxSessionLength: 600,
-          maxIdleTime: 120,
+          config: {
+            faceId,
+            handleSilence: true,
+            maxSessionLength: 600,
+            maxIdleTime: 120,
+          },
         }),
+        generateIceServers(apiKey).catch(() => null),
+      ]);
+      return res.json({
+        provider: 'simli',
+        session_token: tokenData.session_token,
+        warnings: tokenData.warnings,
+        iceServers,
       });
-      if (!response.ok) {
-        const text = await response.text();
-        return res.status(response.status).json({ error: `Simli error: ${text}` });
-      }
-      const data = await response.json();
-      return res.json({ provider: 'simli', ...data });
     }
 
     if (provider === 'heygen') {
@@ -136,6 +137,8 @@ const wss = new WebSocketServer({ server, path: '/ws/live' });
 wss.on('connection', (clientWs) => {
   let geminiWs = null;
   let closed = false;
+  let awaitingTurn = false;
+  let lastUplinkAt = 0;
 
   const safeSend = (payload) => {
     if (clientWs.readyState === WebSocket.OPEN) {
@@ -168,15 +171,21 @@ wss.on('connection', (clientWs) => {
         return;
       }
 
-      const url = `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1alpha.GenerativeService.BidiGenerateContent?key=${encodeURIComponent(apiKey)}`;
+      const url = `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=${encodeURIComponent(apiKey)}`;
       geminiWs = new WebSocket(url);
 
+      let setupDone = false;
+
       geminiWs.on('open', () => {
+        geminiWs._socket?.setNoDelay?.(true);
         const setupPayload = {
           setup: {
             model: model.startsWith('models/') ? model : `models/${model}`,
             generationConfig: {
               responseModalities: ['AUDIO'],
+              thinkingConfig: {
+                thinkingBudget: 0,
+              },
               speechConfig: {
                 voiceConfig: {
                   prebuiltVoiceConfig: {
@@ -185,18 +194,37 @@ wss.on('connection', (clientWs) => {
                 },
               },
             },
+            realtimeInputConfig: {
+              automaticActivityDetection: {
+                disabled: false,
+                startOfSpeechSensitivity: 'START_SENSITIVITY_HIGH',
+                endOfSpeechSensitivity: 'END_SENSITIVITY_HIGH',
+                prefixPaddingMs: 60,
+                silenceDurationMs: 250,
+              },
+            },
+            inputAudioTranscription: {},
+            outputAudioTranscription: {},
             systemInstruction: {
               parts: [{ text: systemInstruction }],
             },
           },
         };
         geminiWs.send(JSON.stringify(setupPayload));
-        safeSend({ type: 'ready', model, voiceName });
       });
 
       geminiWs.on('message', (data) => {
         try {
           const parsed = JSON.parse(data.toString());
+          if (parsed.setupComplete && !setupDone) {
+            setupDone = true;
+            safeSend({ type: 'ready', model, voiceName });
+          }
+          const parts = parsed?.serverContent?.modelTurn?.parts;
+          if (awaitingTurn && Array.isArray(parts) && parts.some((p) => p.inlineData?.data)) {
+            awaitingTurn = false;
+            console.log(`[timing] Gemini first audio byte: ${Date.now() - lastUplinkAt}ms`);
+          }
           safeSend({ type: 'gemini', data: parsed });
         } catch {
           // ignore non-JSON frames
@@ -209,11 +237,19 @@ wss.on('connection', (clientWs) => {
       });
 
       geminiWs.on('close', (code, reason) => {
+        const reasonStr = reason ? reason.toString() : '';
+        console.log('[geminiWs] closed:', code, reasonStr);
         if (!closed) {
+          if (!setupDone || (code !== 1000 && code !== 1005)) {
+            safeSend({
+              type: 'error',
+              message: `Gemini Live disconnected (${code}${reasonStr ? `: ${reasonStr}` : ''})`,
+            });
+          }
           safeSend({
             type: 'closed',
             code,
-            reason: reason ? reason.toString() : '',
+            reason: reasonStr,
           });
         }
       });
@@ -223,15 +259,15 @@ wss.on('connection', (clientWs) => {
     // 2. Forward realtime PCM audio / JPEG video frames to Gemini Live
     if (geminiWs && geminiWs.readyState === WebSocket.OPEN) {
       if (msg.type === 'audio' && msg.data) {
+        lastUplinkAt = Date.now();
+        awaitingTurn = true;
         geminiWs.send(
           JSON.stringify({
             realtimeInput: {
-              mediaChunks: [
-                {
-                  mimeType: msg.mimeType || 'audio/pcm;rate=16000',
-                  data: msg.data,
-                },
-              ],
+              audio: {
+                mimeType: msg.mimeType || 'audio/pcm;rate=16000',
+                data: msg.data,
+              },
             },
           }),
         );
@@ -239,26 +275,18 @@ wss.on('connection', (clientWs) => {
         geminiWs.send(
           JSON.stringify({
             realtimeInput: {
-              mediaChunks: [
-                {
-                  mimeType: msg.mimeType || 'image/jpeg',
-                  data: msg.data,
-                },
-              ],
+              video: {
+                mimeType: msg.mimeType || 'image/jpeg',
+                data: msg.data,
+              },
             },
           }),
         );
       } else if (msg.type === 'text' && msg.text) {
         geminiWs.send(
           JSON.stringify({
-            clientContent: {
-              turns: [
-                {
-                  role: 'user',
-                  parts: [{ text: msg.text }],
-                },
-              ],
-              turnComplete: true,
+            realtimeInput: {
+              text: msg.text,
             },
           }),
         );

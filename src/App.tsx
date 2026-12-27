@@ -10,6 +10,7 @@ import {
   Send,
   MessageSquare,
 } from 'lucide-react';
+import { SimliClient, LogLevel } from 'simli-client';
 import {
   PERSONAS,
   type CallStatus,
@@ -18,14 +19,14 @@ import {
   type TranscriptEntry,
   type UserSettings,
 } from './types';
-import { AudioStreamPlayer, float32ToBase64PCM16 } from './lib/audio';
+import { AudioStreamPlayer, float32ToBase64PCM16, resamplePCM16Base64_24kTo16k } from './lib/audio';
 import { createAvatarSession } from './lib/avatarAdapter';
 import { ReactiveAvatar } from './components/ReactiveAvatar';
 import { SettingsModal } from './components/SettingsModal';
 
 const DEFAULT_SETTINGS: UserSettings = {
   geminiApiKey: '',
-  model: 'gemini-2.0-flash-exp',
+  model: 'gemini-3.1-flash-live-preview',
   avatarProvider: 'none',
   simliApiKey: '',
   simliFaceId: '',
@@ -36,16 +37,20 @@ const DEFAULT_SETTINGS: UserSettings = {
 };
 
 export default function App() {
-  const [persona, setPersona] = useState<Persona>(PERSONAS[0]);
+  const [persona] = useState<Persona>(PERSONAS[0]);
   const [status, setStatus] = useState<CallStatus>('idle');
   const [error, setError] = useState<string | null>(null);
   const [micEnabled, setMicEnabled] = useState(true);
   const [camEnabled, setCamEnabled] = useState(true);
-  const [showTranscript, setShowTranscript] = useState(true);
+  const micEnabledRef = useRef(true);
+  const camEnabledRef = useRef(true);
+  const [showTranscript, setShowTranscript] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settings, setSettings] = useState<UserSettings>(DEFAULT_SETTINGS);
   const [serverConfig, setServerConfig] = useState<ServerConfig | null>(null);
   const [tavusUrl, setTavusUrl] = useState<string | null>(null);
+  const [simliActive, setSimliActive] = useState(false);
+  const [latencyMs, setLatencyMs] = useState<number | null>(null);
   const [textInput, setTextInput] = useState('');
   const [transcript, setTranscript] = useState<TranscriptEntry[]>([
     {
@@ -59,16 +64,33 @@ export default function App() {
   const wsRef = useRef<WebSocket | null>(null);
   const playerRef = useRef<AudioStreamPlayer>(new AudioStreamPlayer());
   const localVideoRef = useRef<HTMLVideoElement | null>(null);
+  const simliVideoRef = useRef<HTMLVideoElement | null>(null);
+  const simliAudioRef = useRef<HTMLAudioElement | null>(null);
+  const simliClientRef = useRef<SimliClient | null>(null);
+  const isFirstTurnAudioRef = useRef(true);
+  const lastSpeechAtRef = useRef<number>(0);
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
-  const processorRef = useRef<ScriptProcessorNode | null>(null);
+  const processorRef = useRef<AudioNode | null>(null);
   const videoTimerRef = useRef<number | null>(null);
 
   const appendTranscript = useCallback((speaker: TranscriptEntry['speaker'], text: string) => {
-    setTranscript((prev) => [
-      ...prev.slice(-40),
-      { id: `${Date.now()}-${Math.random()}`, speaker, text, timestamp: Date.now() },
-    ]);
+    setTranscript((prev) => {
+      const last = prev[prev.length - 1];
+      if (last && last.speaker === speaker && speaker !== 'system') {
+        const updated = [...prev];
+        updated[updated.length - 1] = {
+          ...last,
+          text: `${last.text}${text}`,
+          timestamp: Date.now(),
+        };
+        return updated;
+      }
+      return [
+        ...prev.slice(-40),
+        { id: `${Date.now()}-${Math.random()}`, speaker, text, timestamp: Date.now() },
+      ];
+    });
   }, []);
 
   useEffect(() => {
@@ -108,7 +130,12 @@ export default function App() {
       wsRef.current.close();
       wsRef.current = null;
     }
+    if (simliClientRef.current) {
+      void simliClientRef.current.stop();
+      simliClientRef.current = null;
+    }
     playerRef.current.interrupt();
+    setSimliActive(false);
     setTavusUrl(null);
     setStatus('idle');
   }, []);
@@ -120,81 +147,138 @@ export default function App() {
     setStatus('connecting');
 
     try {
-      // 1. Initialize optional photorealistic avatar provider
-      const avatarSession = await createAvatarSession(settings);
-      if (avatarSession.provider === 'tavus' && avatarSession.conversationUrl) {
-        setTavusUrl(avatarSession.conversationUrl);
-        appendTranscript('system', 'Connected to Tavus photorealistic video conversation.');
-        setStatus('live');
-        return;
-      }
+      const protocol = window.location.protocol === 'https:' ? 'wss' : 'ws';
+      const ws = new WebSocket(`${protocol}://${window.location.host}/ws/live`);
+      wsRef.current = ws;
 
-      if (avatarSession.message) {
-        appendTranscript('system', avatarSession.message);
-      }
+      const geminiReadyPromise = new Promise<void>((resolve, reject) => {
+        ws.onopen = () => {
+          ws.send(
+            JSON.stringify({
+              type: 'init',
+              apiKey: settings.geminiApiKey || undefined,
+              model: settings.model,
+              voiceName: persona.voiceName,
+              systemInstruction: persona.systemInstruction,
+            }),
+          );
+        };
 
-      // 2. Acquire mic + optional camera
-      const stream = await navigator.mediaDevices.getUserMedia({
+        ws.onmessage = (event) => {
+          const msg = JSON.parse(event.data);
+          if (msg.type === 'ready') {
+            resolve();
+          } else if (msg.type === 'error') {
+            setError(msg.message);
+            setStatus('error');
+            reject(new Error(msg.message));
+            stopCall();
+          } else if (msg.type === 'gemini') {
+            const content = msg.data?.serverContent;
+            if (content?.interrupted) {
+              playerRef.current.interrupt();
+              simliClientRef.current?.ClearBuffer();
+              isFirstTurnAudioRef.current = true;
+            }
+            if (content?.turnComplete) {
+              isFirstTurnAudioRef.current = true;
+            }
+            if (content?.inputTranscription?.text) {
+              appendTranscript('you', content.inputTranscription.text);
+            }
+            if (content?.outputTranscription?.text) {
+              appendTranscript('ai', content.outputTranscription.text);
+            }
+            const parts = content?.modelTurn?.parts || [];
+            for (const part of parts) {
+              if (part.inlineData?.mimeType?.startsWith('audio/pcm') && part.inlineData.data) {
+                if (isFirstTurnAudioRef.current && lastSpeechAtRef.current > 0) {
+                  const elapsed = Math.round(performance.now() - lastSpeechAtRef.current);
+                  setLatencyMs(elapsed);
+                  console.log(`[timing] Voice-to-first-audio latency: ${elapsed}ms`);
+                }
+                if (simliClientRef.current) {
+                  const pcm16k = resamplePCM16Base64_24kTo16k(part.inlineData.data);
+                  if (isFirstTurnAudioRef.current) {
+                    isFirstTurnAudioRef.current = false;
+                    simliClientRef.current.sendAudioDataImmediate(pcm16k);
+                  } else {
+                    simliClientRef.current.sendAudioData(pcm16k);
+                  }
+                } else {
+                  isFirstTurnAudioRef.current = false;
+                  playerRef.current.enqueueBase64PCM(part.inlineData.data);
+                }
+              }
+              if (part.text) {
+                appendTranscript('ai', part.text);
+              }
+            }
+          }
+        };
+
+        ws.onerror = () => {
+          const msg = 'WebSocket connection failed. Make sure the Node server is running.';
+          setError(msg);
+          setStatus('error');
+          reject(new Error(msg));
+        };
+
+        ws.onclose = () => {
+          setStatus((curr) => (curr === 'live' ? 'idle' : curr));
+        };
+      });
+
+      const mediaPromise = navigator.mediaDevices.getUserMedia({
         audio: { echoCancellation: true, noiseSuppression: true },
         video: camEnabled ? { width: 640, height: 360 } : false,
       });
+
+      const avatarPromise = (async () => {
+        const avatarSession = await createAvatarSession(settings);
+        if (avatarSession.provider === 'tavus' && avatarSession.conversationUrl) {
+          setTavusUrl(avatarSession.conversationUrl);
+          appendTranscript('system', 'Connected to Tavus photorealistic video conversation.');
+          return 'tavus' as const;
+        }
+        if (avatarSession.provider === 'simli' && avatarSession.sessionToken) {
+          if (!simliVideoRef.current || !simliAudioRef.current) {
+            throw new Error('Simli media elements are not ready.');
+          }
+          const client = new SimliClient(
+            avatarSession.sessionToken,
+            simliVideoRef.current,
+            simliAudioRef.current,
+            avatarSession.iceServers ?? null,
+            LogLevel.ERROR,
+          );
+          simliClientRef.current = client;
+          client.on('stop', () => {
+            setSimliActive(false);
+          });
+          await client.start();
+          setSimliActive(true);
+        }
+        if (avatarSession.message) {
+          appendTranscript('system', avatarSession.message);
+        }
+        return 'ok' as const;
+      })();
+
+      const [stream, avatarMode] = await Promise.all([mediaPromise, avatarPromise, geminiReadyPromise]);
       mediaStreamRef.current = stream;
       if (localVideoRef.current) {
         localVideoRef.current.srcObject = stream;
       }
 
-      // 3. Connect WebSocket bridge to Gemini Live API
-      const protocol = window.location.protocol === 'https:' ? 'wss' : 'ws';
-      const ws = new WebSocket(`${protocol}://${window.location.host}/ws/live`);
-      wsRef.current = ws;
+      if (avatarMode === 'tavus') {
+        setStatus('live');
+        return;
+      }
 
-      ws.onopen = () => {
-        ws.send(
-          JSON.stringify({
-            type: 'init',
-            apiKey: settings.geminiApiKey || undefined,
-            model: settings.model,
-            voiceName: persona.voiceName,
-            systemInstruction: persona.systemInstruction,
-          }),
-        );
-      };
-
-      ws.onmessage = (event) => {
-        const msg = JSON.parse(event.data);
-        if (msg.type === 'ready') {
-          setStatus('live');
-          appendTranscript('system', `${persona.name} is live. Start speaking naturally.`);
-          startMediaStreaming(ws, stream);
-        } else if (msg.type === 'error') {
-          setError(msg.message);
-          setStatus('error');
-          stopCall();
-        } else if (msg.type === 'gemini') {
-          const content = msg.data?.serverContent;
-          if (content?.interrupted) {
-            playerRef.current.interrupt();
-          }
-          const parts = content?.modelTurn?.parts || [];
-          for (const part of parts) {
-            if (part.inlineData?.mimeType?.startsWith('audio/pcm') && part.inlineData.data) {
-              playerRef.current.enqueueBase64PCM(part.inlineData.data);
-            }
-            if (part.text) {
-              appendTranscript('ai', part.text);
-            }
-          }
-        }
-      };
-
-      ws.onerror = () => {
-        setError('WebSocket connection failed. Make sure the Node server is running.');
-        setStatus('error');
-      };
-
-      ws.onclose = () => {
-        setStatus((curr) => (curr === 'live' ? 'idle' : curr));
-      };
+      setStatus('live');
+      appendTranscript('system', `${persona.name} is live. Start speaking naturally.`);
+      void startMediaStreaming(ws, stream);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to start live session.');
       setStatus('error');
@@ -202,43 +286,93 @@ export default function App() {
     }
   };
 
-  const startMediaStreaming = (ws: WebSocket, stream: MediaStream) => {
-    // 16kHz PCM audio uplink
-    const audioCtx = new AudioContext({ sampleRate: 16000 });
+  const startMediaStreaming = async (ws: WebSocket, stream: MediaStream) => {
+    // Low-latency 16kHz PCM audio uplink via AudioWorklet (off main thread, ~32ms frames)
+    const audioCtx = new AudioContext({ sampleRate: 16000, latencyHint: 'interactive' });
+    if (audioCtx.state === 'suspended') {
+      await audioCtx.resume();
+    }
     audioCtxRef.current = audioCtx;
     const source = audioCtx.createMediaStreamSource(stream);
-    const processor = audioCtx.createScriptProcessor(4096, 1, 1);
-    processorRef.current = processor;
 
-    processor.onaudioprocess = (e) => {
-      if (!micEnabled || ws.readyState !== WebSocket.OPEN) return;
-      const input = e.inputBuffer.getChannelData(0);
-      ws.send(
-        JSON.stringify({
-          type: 'audio',
-          mimeType: 'audio/pcm;rate=16000',
-          data: float32ToBase64PCM16(input),
-        }),
-      );
-    };
+    if (audioCtx.audioWorklet) {
+      const workletCode = `
+        class PCMUploader extends AudioWorkletProcessor {
+          constructor() {
+            super();
+            this.buf = new Float32Array(512);
+            this.offset = 0;
+          }
+          process(inputs) {
+            const input = inputs[0]?.[0];
+            if (!input) return true;
+            for (let i = 0; i < input.length; i++) {
+              this.buf[this.offset++] = input[i];
+              if (this.offset >= this.buf.length) {
+                this.port.postMessage(this.buf.slice());
+                this.offset = 0;
+              }
+            }
+            return true;
+          }
+        }
+        registerProcessor('pcm-uploader', PCMUploader);
+      `;
+      const blobUrl = URL.createObjectURL(new Blob([workletCode], { type: 'application/javascript' }));
+      await audioCtx.audioWorklet.addModule(blobUrl);
+      URL.revokeObjectURL(blobUrl);
 
-    source.connect(processor);
-    processor.connect(audioCtx.destination);
+      const workletNode = new AudioWorkletNode(audioCtx, 'pcm-uploader');
+      workletNode.port.onmessage = (ev: MessageEvent<Float32Array>) => {
+        if (!micEnabledRef.current || ws.readyState !== WebSocket.OPEN) return;
+        let energy = 0;
+        for (let i = 0; i < ev.data.length; i += 8) energy += Math.abs(ev.data[i]);
+        if (energy / (ev.data.length / 8) > 0.015) {
+          lastSpeechAtRef.current = performance.now();
+        }
+        ws.send(
+          JSON.stringify({
+            type: 'audio',
+            mimeType: 'audio/pcm;rate=16000',
+            data: float32ToBase64PCM16(ev.data),
+          }),
+        );
+      };
+      source.connect(workletNode);
+      workletNode.connect(audioCtx.destination);
+      processorRef.current = workletNode;
+    } else {
+      const processor = audioCtx.createScriptProcessor(1024, 1, 1);
+      processor.onaudioprocess = (e) => {
+        if (!micEnabledRef.current || ws.readyState !== WebSocket.OPEN) return;
+        const input = e.inputBuffer.getChannelData(0);
+        ws.send(
+          JSON.stringify({
+            type: 'audio',
+            mimeType: 'audio/pcm;rate=16000',
+            data: float32ToBase64PCM16(input),
+          }),
+        );
+      };
+      source.connect(processor);
+      processor.connect(audioCtx.destination);
+      processorRef.current = processor;
+    }
 
-    // Optional 1fps webcam frame uplink so Gemini Live can see you
+    // Send compact webcam frame every 2s so Gemini sees you with minimal latency impact
     const canvas = document.createElement('canvas');
     videoTimerRef.current = window.setInterval(() => {
       const video = localVideoRef.current;
-      if (!camEnabled || !video || video.videoWidth === 0 || ws.readyState !== WebSocket.OPEN) return;
-      canvas.width = 320;
-      canvas.height = 180;
+      if (!camEnabledRef.current || !video || video.videoWidth === 0 || ws.readyState !== WebSocket.OPEN) return;
+      canvas.width = 256;
+      canvas.height = 144;
       const ctx = canvas.getContext('2d');
       if (!ctx) return;
       ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-      const dataUrl = canvas.toDataURL('image/jpeg', 0.6);
+      const dataUrl = canvas.toDataURL('image/jpeg', 0.45);
       const base64 = dataUrl.split(',')[1];
       ws.send(JSON.stringify({ type: 'video', mimeType: 'image/jpeg', data: base64 }));
-    }, 1000);
+    }, 2000);
   };
 
   const sendText = () => {
@@ -254,6 +388,7 @@ export default function App() {
   const toggleMic = () => {
     setMicEnabled((prev) => {
       const next = !prev;
+      micEnabledRef.current = next;
       mediaStreamRef.current?.getAudioTracks().forEach((t) => {
         t.enabled = next;
       });
@@ -264,6 +399,7 @@ export default function App() {
   const toggleCam = () => {
     setCamEnabled((prev) => {
       const next = !prev;
+      camEnabledRef.current = next;
       mediaStreamRef.current?.getVideoTracks().forEach((t) => {
         t.enabled = next;
       });
@@ -278,20 +414,7 @@ export default function App() {
       <header className="top-bar">
         <div className="brand">
           <span className={`brand-dot ${status}`} />
-          <span>Nuance Live AI</span>
-        </div>
-
-        <div className="persona-pills" role="tablist" aria-label="Choose persona">
-          {PERSONAS.map((p) => (
-            <button
-              key={p.id}
-              className={`persona-pill ${p.id === persona.id ? 'active' : ''}`}
-              onClick={() => setPersona(p)}
-              disabled={status === 'live'}
-            >
-              {p.name}
-            </button>
-          ))}
+          <span>Realistic Voice{latencyMs !== null && status === 'live' ? ` · ${latencyMs}ms` : ''}</span>
         </div>
 
         <button className="icon-btn" onClick={() => setSettingsOpen(true)} aria-label="Settings">
@@ -302,29 +425,51 @@ export default function App() {
       {error && <div className="error-banner">{error}</div>}
 
       <main className="stage">
-        {tavusUrl ? (
-          <iframe
-            src={tavusUrl}
-            title="Tavus Live Video Conversation"
-            className="tavus-frame"
-            allow="camera; microphone; autoplay; display-capture"
-          />
-        ) : (
-          <div className="avatar-stage">
-            <ReactiveAvatar persona={persona} getAudioLevel={getAudioLevel} isLive={status === 'live'} />
-            <div className="persona-meta">
-              <div className="persona-name">{persona.name}</div>
-              <div className="persona-role">{persona.role}</div>
-              <div className="status-badge">
-                {status === 'live'
-                  ? 'Live · Full-duplex Gemini Audio'
-                  : status === 'connecting'
-                    ? 'Connecting...'
-                    : 'Ready to call'}
+        <div className="video-grid">
+          <div className="video-frame">
+            <video
+              ref={simliVideoRef}
+              autoPlay
+              playsInline
+              className="simli-video"
+              style={{ display: simliActive ? 'block' : 'none' }}
+            />
+            <audio ref={simliAudioRef} autoPlay style={{ display: 'none' }} />
+
+            {tavusUrl ? (
+              <iframe
+                src={tavusUrl}
+                title="Tavus Live Video Conversation"
+                className="tavus-frame"
+                allow="camera; microphone; autoplay; display-capture"
+              />
+            ) : !simliActive ? (
+              <div className="avatar-stage">
+                <ReactiveAvatar persona={persona} getAudioLevel={getAudioLevel} isLive={status === 'live'} />
+                <div className="persona-meta">
+                  <div className="persona-name">{persona.name}</div>
+                  <div className="persona-role">{persona.role}</div>
+                  <div className="status-badge">
+                    {status === 'live'
+                      ? 'Live · Full-duplex Gemini Audio'
+                      : status === 'connecting'
+                        ? 'Connecting...'
+                        : 'Ready to call'}
+                  </div>
+                </div>
               </div>
-            </div>
+            ) : null}
+
+            <span className="frame-label">
+              {persona.name} {status === 'live' ? '· Live' : ''}
+            </span>
           </div>
-        )}
+
+          <div className="video-frame">
+            <video ref={localVideoRef} autoPlay muted playsInline className="user-video" />
+            <span className="frame-label">You {camEnabled ? '' : '(Cam off)'}</span>
+          </div>
+        </div>
 
         {showTranscript && (
           <aside className="transcript-panel">
@@ -358,11 +503,6 @@ export default function App() {
             </div>
           </aside>
         )}
-
-        <div className="user-pip">
-          <video ref={localVideoRef} autoPlay muted playsInline />
-          <span className="user-pip-label">You {camEnabled ? '' : '(Cam off)'}</span>
-        </div>
       </main>
 
       <div className="dock-wrap">

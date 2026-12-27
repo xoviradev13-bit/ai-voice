@@ -4,6 +4,7 @@ export type AvatarSessionResult = {
   provider: AvatarProvider;
   mode: 'local-avatar' | 'remote-video';
   sessionToken?: string;
+  iceServers?: RTCIceServer[] | null;
   conversationUrl?: string;
   message?: string;
 };
@@ -40,6 +41,7 @@ export async function createAvatarSession(settings: UserSettings): Promise<Avata
     provider: settings.avatarProvider,
     mode: 'remote-video',
     sessionToken: data.session_token || data.token,
+    iceServers: data.iceServers ?? null,
     conversationUrl: data.conversation_url,
     message: `Connected to ${settings.avatarProvider.toUpperCase()} avatar session`,
   };

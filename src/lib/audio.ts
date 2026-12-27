@@ -32,6 +32,35 @@ export function base64ToFloat32PCM16(base64: string): Float32Array<ArrayBuffer> 
   return out;
 }
 
+// Resample Gemini Live 24kHz PCM16 base64 audio to 16kHz PCM16 Uint8Array for Simli
+export function resamplePCM16Base64_24kTo16k(base64: string): Uint8Array {
+  const binary = atob(base64);
+  const len = binary.length;
+  const srcBytes = new Uint8Array(len);
+  for (let i = 0; i < len; i++) {
+    srcBytes[i] = binary.charCodeAt(i);
+  }
+  const srcView = new DataView(srcBytes.buffer);
+  const srcCount = Math.floor(len / 2);
+  if (srcCount === 0) return new Uint8Array(0);
+
+  const dstCount = Math.floor((srcCount * 16000) / 24000);
+  const dstBuffer = new ArrayBuffer(dstCount * 2);
+  const dstView = new DataView(dstBuffer);
+
+  for (let i = 0; i < dstCount; i++) {
+    const srcPos = (i * 24000) / 16000;
+    const idx = Math.floor(srcPos);
+    const frac = srcPos - idx;
+    const s0 = srcView.getInt16(idx * 2, true);
+    const s1 = idx + 1 < srcCount ? srcView.getInt16((idx + 1) * 2, true) : s0;
+    const sample = Math.round(s0 + (s1 - s0) * frac);
+    dstView.setInt16(i * 2, Math.max(-32768, Math.min(32767, sample)), true);
+  }
+
+  return new Uint8Array(dstBuffer);
+}
+
 export class AudioStreamPlayer {
   private ctx: AudioContext | null = null;
   private analyser: AnalyserNode | null = null;
@@ -66,7 +95,7 @@ export class AudioStreamPlayer {
 
     const now = ctx.currentTime;
     if (this.nextTime < now) {
-      this.nextTime = now + 0.02;
+      this.nextTime = now + 0.005;
     }
     source.start(this.nextTime);
     this.nextTime += audioBuffer.duration;
