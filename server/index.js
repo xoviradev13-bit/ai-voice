@@ -30,7 +30,7 @@ const DIST_DIR = path.resolve(__dirname, '../dist');
 
 const PORT = Number(process.env.PORT || 3001);
 const GEMINI_LIVE_MODEL = process.env.GEMINI_LIVE_MODEL || 'gemini-3.1-flash-live-preview';
-const SUMMARY_MODEL = process.env.GEMINI_SUMMARY_MODEL || 'gemini-2.5-flash';
+const SUMMARY_MODEL = process.env.GEMINI_SUMMARY_MODEL || 'gemini-3.5-flash-lite';
 const AVATAR_PROVIDER = (process.env.AVATAR_PROVIDER || 'none').toLowerCase();
 
 const app = express();
