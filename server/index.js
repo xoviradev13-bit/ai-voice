@@ -2,7 +2,14 @@ import 'dotenv/config';
 import express from 'express';
 import cors from 'cors';
 import http from 'http';
+import path from 'path';
+import fs from 'fs';
+import { fileURLToPath } from 'url';
 import { WebSocketServer, WebSocket } from 'ws';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const DIST_DIR = path.resolve(__dirname, '../dist');
 
 const PORT = Number(process.env.PORT || 3001);
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY || '';
@@ -267,8 +274,19 @@ wss.on('connection', (clientWs) => {
   });
 });
 
-server.listen(PORT, () => {
-  console.log(`Nuance Live server listening on http://localhost:${PORT}`);
+// Serve built Vite frontend in production (single-container Coolify deploy)
+if (fs.existsSync(DIST_DIR)) {
+  app.use(express.static(DIST_DIR));
+  app.get('*', (req, res, next) => {
+    if (req.path.startsWith('/api/') || req.path.startsWith('/ws/')) {
+      return next();
+    }
+    res.sendFile(path.join(DIST_DIR, 'index.html'));
+  });
+}
+
+server.listen(PORT, '0.0.0.0', () => {
+  console.log(`Nuance Live server listening on http://0.0.0.0:${PORT}`);
   console.log(`  Gemini configured: ${Boolean(GEMINI_API_KEY)}`);
   console.log(`  Avatar provider:   ${AVATAR_PROVIDER}`);
 });
