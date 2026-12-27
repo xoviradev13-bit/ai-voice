@@ -32,33 +32,58 @@ export function base64ToFloat32PCM16(base64: string): Float32Array<ArrayBuffer> 
   return out;
 }
 
-// Resample Gemini Live 24kHz PCM16 base64 audio to 16kHz PCM16 Uint8Array for Simli
-export function resamplePCM16Base64_24kTo16k(base64: string): Uint8Array {
-  const binary = atob(base64);
-  const len = binary.length;
-  const srcBytes = new Uint8Array(len);
-  for (let i = 0; i < len; i++) {
-    srcBytes[i] = binary.charCodeAt(i);
+// Stateful 24kHz -> 16kHz PCM16 resampler (prevents seam clicks/glitches across chunks)
+export class PCMResampler24kTo16k {
+  private pos = 0; // fractional position in input stream (ratio 1.5)
+  private lastSample = 0;
+  private hasLast = false;
+
+  processBase64(base64: string): Uint8Array {
+    const binary = atob(base64);
+    const len = binary.length;
+    const srcCount = Math.floor(len / 2);
+    if (srcCount === 0) return new Uint8Array(0);
+
+    const srcBytes = new Uint8Array(len);
+    for (let i = 0; i < len; i++) {
+      srcBytes[i] = binary.charCodeAt(i);
+    }
+    const srcView = new DataView(srcBytes.buffer);
+
+    const out: number[] = [];
+    const ratio = 24000 / 16000; // 1.5 input samples per output sample
+
+    while (this.pos < srcCount) {
+      const idx = Math.floor(this.pos);
+      const frac = this.pos - idx;
+      const s0 = idx === -1 ? this.lastSample : srcView.getInt16(idx * 2, true);
+      const s1 = idx + 1 < srcCount ? srcView.getInt16((idx + 1) * 2, true) : s0;
+      const sample = Math.round(s0 + (s1 - s0) * frac);
+      out.push(Math.max(-32768, Math.min(32767, sample)));
+      this.pos += ratio;
+    }
+
+    this.lastSample = srcView.getInt16((srcCount - 1) * 2, true);
+    this.hasLast = true;
+    this.pos -= srcCount;
+
+    const dstBuffer = new ArrayBuffer(out.length * 2);
+    const dstView = new DataView(dstBuffer);
+    for (let i = 0; i < out.length; i++) {
+      dstView.setInt16(i * 2, out[i], true);
+    }
+    return new Uint8Array(dstBuffer);
   }
-  const srcView = new DataView(srcBytes.buffer);
-  const srcCount = Math.floor(len / 2);
-  if (srcCount === 0) return new Uint8Array(0);
 
-  const dstCount = Math.floor((srcCount * 16000) / 24000);
-  const dstBuffer = new ArrayBuffer(dstCount * 2);
-  const dstView = new DataView(dstBuffer);
-
-  for (let i = 0; i < dstCount; i++) {
-    const srcPos = (i * 24000) / 16000;
-    const idx = Math.floor(srcPos);
-    const frac = srcPos - idx;
-    const s0 = srcView.getInt16(idx * 2, true);
-    const s1 = idx + 1 < srcCount ? srcView.getInt16((idx + 1) * 2, true) : s0;
-    const sample = Math.round(s0 + (s1 - s0) * frac);
-    dstView.setInt16(i * 2, Math.max(-32768, Math.min(32767, sample)), true);
+  reset(): void {
+    this.pos = 0;
+    this.lastSample = 0;
+    this.hasLast = false;
   }
 
-  return new Uint8Array(dstBuffer);
+  get initialized(): boolean {
+    return this.hasLast;
+  }
 }
 
 export class AudioStreamPlayer {
@@ -95,7 +120,7 @@ export class AudioStreamPlayer {
 
     const now = ctx.currentTime;
     if (this.nextTime < now) {
-      this.nextTime = now + 0.04;
+      this.nextTime = now + 0.06;
     }
     source.start(this.nextTime);
     this.nextTime += audioBuffer.duration;

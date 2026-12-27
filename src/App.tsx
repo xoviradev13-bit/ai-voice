@@ -11,6 +11,7 @@ import {
   MessageSquare,
   Sparkles,
   Camera,
+  UserCircle2,
 } from 'lucide-react';
 import { SimliClient, LogLevel } from 'simli-client';
 import {
@@ -21,10 +22,26 @@ import {
   type TranscriptEntry,
   type UserSettings,
 } from './types';
-import { AudioStreamPlayer, float32ToBase64PCM16, resamplePCM16Base64_24kTo16k } from './lib/audio';
+import { AudioStreamPlayer, PCMResampler24kTo16k, float32ToBase64PCM16 } from './lib/audio';
 import { createAvatarSession } from './lib/avatarAdapter';
+import { authClient } from './lib/authClient';
 import { ReactiveAvatar } from './components/ReactiveAvatar';
 import { SettingsModal } from './components/SettingsModal';
+import { AuthModal } from './components/AuthModal';
+
+type AppUser = {
+  id: string;
+  name: string;
+  email: string;
+  image?: string | null;
+  isAdmin: boolean;
+  isLocalFallback?: boolean;
+};
+
+type AuthCaps = {
+  enabled: boolean;
+  googleEnabled: boolean;
+};
 
 const DEFAULT_SETTINGS: UserSettings = {
   geminiApiKey: '',
@@ -48,10 +65,15 @@ export default function App() {
   const camEnabledRef = useRef(true);
   const [showTranscript, setShowTranscript] = useState(true);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [authOpen, setAuthOpen] = useState(false);
+  const [currentUser, setCurrentUser] = useState<AppUser | null>(null);
+  const [authCaps, setAuthCaps] = useState<AuthCaps>({ enabled: false, googleEnabled: false });
   const [settings, setSettings] = useState<UserSettings>(DEFAULT_SETTINGS);
   const [serverConfig, setServerConfig] = useState<ServerConfig | null>(null);
+  const transcriptRef = useRef<TranscriptEntry[]>([]);
   const [tavusUrl, setTavusUrl] = useState<string | null>(null);
   const [simliActive, setSimliActive] = useState(false);
+  const [simliUnavailable, setSimliUnavailable] = useState(false);
   const [latencyMs, setLatencyMs] = useState<number | null>(null);
   const [textInput, setTextInput] = useState('');
   const [transcript, setTranscript] = useState<TranscriptEntry[]>([
@@ -72,6 +94,8 @@ export default function App() {
   const callIdRef = useRef(0);
   const isFirstTurnAudioRef = useRef(true);
   const simliPendingBytesRef = useRef<Uint8Array>(new Uint8Array(0));
+  const resamplerRef = useRef<PCMResampler24kTo16k>(new PCMResampler24kTo16k());
+  const aiSpeakingRef = useRef(false);
   const lastSpeechAtRef = useRef<number>(0);
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
@@ -97,7 +121,22 @@ export default function App() {
     });
   }, []);
 
+  const loadMe = useCallback(() => {
+    fetch('/api/me', { credentials: 'include' })
+      .then((r) => r.json())
+      .then((data) => {
+        setCurrentUser(data.user || null);
+        if (data.auth) setAuthCaps(data.auth);
+      })
+      .catch(() => {});
+  }, []);
+
   useEffect(() => {
+    transcriptRef.current = transcript;
+  }, [transcript]);
+
+  useEffect(() => {
+    loadMe();
     fetch('/api/config')
       .then((r) => r.json())
       .then((cfg: ServerConfig) => {
@@ -111,7 +150,7 @@ export default function App() {
       .catch(() => {
         // backend may not be running yet
       });
-  }, []);
+  }, [loadMe]);
 
   const stopCall = useCallback(() => {
     callIdRef.current += 1;
@@ -151,12 +190,39 @@ export default function App() {
       simliAudioRef.current.srcObject = null;
     }
     simliPendingBytesRef.current = new Uint8Array(0);
+    resamplerRef.current.reset();
+    aiSpeakingRef.current = false;
     isFirstTurnAudioRef.current = true;
     playerRef.current.interrupt();
     setSimliActive(false);
+    setSimliUnavailable(false);
     setTavusUrl(null);
     setStatus('idle');
   }, []);
+
+  const handleEndCall = useCallback(() => {
+    const snapshot = [...transcriptRef.current];
+    const activePersona = persona;
+    stopCall();
+
+    const spokenLines = snapshot.filter((t) => t.speaker === 'you' || t.speaker === 'ai');
+    if (spokenLines.length >= 2) {
+      appendTranscript('system', `Đang lưu trí nhớ buổi học với ${activePersona.name}...`);
+      fetch(`/api/memory/${activePersona.id}/summarize`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ personaName: activePersona.name, transcript: snapshot }),
+      })
+        .then((r) => r.json())
+        .then((data) => {
+          if (data?.summary) {
+            appendTranscript('system', `Đã lưu trí nhớ buổi học với ${activePersona.name}.`);
+          }
+        })
+        .catch(() => {});
+    }
+  }, [persona, stopCall, appendTranscript]);
 
   useEffect(() => stopCall, [stopCall]);
 
@@ -165,6 +231,7 @@ export default function App() {
     setError(null);
     setStatus('connecting');
     setSimliActive(false);
+    setSimliUnavailable(false);
 
     try {
       const protocol = window.location.protocol === 'https:' ? 'wss' : 'ws';
@@ -178,6 +245,7 @@ export default function App() {
               type: 'init',
               apiKey: settings.geminiApiKey || undefined,
               model: settings.model,
+              personaId: persona.id,
               voiceName: persona.voiceName,
               systemInstruction: persona.systemInstruction,
             }),
@@ -200,6 +268,8 @@ export default function App() {
               playerRef.current.interrupt();
               simliClientRef.current?.ClearBuffer();
               simliPendingBytesRef.current = new Uint8Array(0);
+              resamplerRef.current.reset();
+              aiSpeakingRef.current = false;
               isFirstTurnAudioRef.current = true;
             }
             if (content?.turnComplete) {
@@ -212,6 +282,8 @@ export default function App() {
                 }
                 simliPendingBytesRef.current = new Uint8Array(0);
               }
+              resamplerRef.current.reset();
+              aiSpeakingRef.current = false;
               isFirstTurnAudioRef.current = true;
             }
             if (content?.inputTranscription?.text) {
@@ -223,20 +295,21 @@ export default function App() {
             const parts = content?.modelTurn?.parts || [];
             for (const part of parts) {
               if (part.inlineData?.mimeType?.startsWith('audio/pcm') && part.inlineData.data) {
+                aiSpeakingRef.current = true;
                 if (isFirstTurnAudioRef.current && lastSpeechAtRef.current > 0) {
                   const elapsed = Math.round(performance.now() - lastSpeechAtRef.current);
                   setLatencyMs(elapsed);
                   console.log(`[timing] Voice-to-first-audio latency: ${elapsed}ms`);
                 }
                 if (simliClientRef.current) {
-                  const pcm16k = resamplePCM16Base64_24kTo16k(part.inlineData.data);
+                  const pcm16k = resamplerRef.current.processBase64(part.inlineData.data);
                   const prev = simliPendingBytesRef.current;
                   const merged = new Uint8Array(prev.length + pcm16k.length);
                   merged.set(prev, 0);
                   merged.set(pcm16k, prev.length);
 
-                  // Send steady ~4000-byte (125ms) chunks to Simli to prevent jitter/stutter
-                  const CHUNK_BYTES = 4000;
+                  // Send steady 6400-byte (200ms) chunks to Simli to absorb WebRTC jitter cleanly
+                  const CHUNK_BYTES = 6400;
                   let offset = 0;
                   while (merged.length - offset >= CHUNK_BYTES) {
                     const chunk = merged.slice(offset, offset + CHUNK_BYTES);
@@ -283,52 +356,69 @@ export default function App() {
       });
 
       const avatarPromise = (async () => {
-        const avatarSession = await createAvatarSession(settings, persona.simliFaceId);
-        if (avatarSession.provider === 'tavus' && avatarSession.conversationUrl) {
-          setTavusUrl(avatarSession.conversationUrl);
-          appendTranscript('system', 'Connected to Tavus photorealistic video conversation.');
-          return 'tavus' as const;
-        }
-        if (avatarSession.provider === 'simli' && avatarSession.sessionToken) {
-          if (!simliVideoRef.current || !simliAudioRef.current) {
-            throw new Error('Simli media elements are not ready.');
+        try {
+          const avatarSession = await createAvatarSession(settings, persona.simliFaceId);
+          if (avatarSession.provider === 'none') {
+            setSimliUnavailable(true);
+            return 'ok' as const;
           }
-          const client = new SimliClient(
-            avatarSession.sessionToken,
-            simliVideoRef.current,
-            simliAudioRef.current,
-            avatarSession.iceServers ?? null,
-            LogLevel.ERROR,
-          );
-          client.on('stop', () => {
-            if (callIdRef.current === currentCallId) {
-              setSimliActive(false);
+          if (avatarSession.provider === 'tavus' && avatarSession.conversationUrl) {
+            setTavusUrl(avatarSession.conversationUrl);
+            appendTranscript('system', 'Connected to Tavus photorealistic video conversation.');
+            return 'tavus' as const;
+          }
+          if (avatarSession.provider === 'simli' && avatarSession.sessionToken) {
+            if (!simliVideoRef.current || !simliAudioRef.current) {
+              setSimliUnavailable(true);
+              return 'ok' as const;
             }
-          });
-          // Connect Simli WebRTC in the background so mic + Gemini voice go live immediately
-          void client
-            .start()
-            .then(() => {
-              if (callIdRef.current !== currentCallId) {
-                void client.stop();
-                return;
-              }
-              // Stop local fallback audio immediately so it never overlaps Simli WebRTC audio
-              playerRef.current.interrupt();
-              simliPendingBytesRef.current = new Uint8Array(0);
-              isFirstTurnAudioRef.current = true;
-              simliClientRef.current = client;
-              setSimliActive(true);
-            })
-            .catch((err) => {
-              console.error('[Simli] background start failed:', err);
+            const client = new SimliClient(
+              avatarSession.sessionToken,
+              simliVideoRef.current,
+              simliAudioRef.current,
+              avatarSession.iceServers ?? null,
+              LogLevel.ERROR,
+            );
+            client.on('stop', () => {
               if (callIdRef.current === currentCallId) {
                 setSimliActive(false);
+                setSimliUnavailable(true);
               }
             });
-        }
-        if (avatarSession.message) {
-          appendTranscript('system', avatarSession.message);
+            // Connect Simli WebRTC in the background so mic + Gemini voice go live immediately
+            void client
+              .start()
+              .then(() => {
+                if (callIdRef.current !== currentCallId) {
+                  void client.stop();
+                  return;
+                }
+                // Stop local fallback audio immediately so it never overlaps Simli WebRTC audio
+                playerRef.current.interrupt();
+                simliPendingBytesRef.current = new Uint8Array(0);
+                resamplerRef.current.reset();
+                isFirstTurnAudioRef.current = true;
+                simliClientRef.current = client;
+                setSimliActive(true);
+                setSimliUnavailable(false);
+              })
+              .catch((err) => {
+                console.error('[Simli] background start failed:', err);
+                if (callIdRef.current === currentCallId) {
+                  setSimliActive(false);
+                  setSimliUnavailable(true);
+                }
+              });
+          }
+          if (avatarSession.message) {
+            appendTranscript('system', avatarSession.message);
+          }
+        } catch (err) {
+          console.error('[Avatar] session error:', err);
+          if (callIdRef.current === currentCallId) {
+            setSimliActive(false);
+            setSimliUnavailable(true);
+          }
         }
         return 'ok' as const;
       })();
@@ -433,11 +523,20 @@ export default function App() {
       processorRef.current = processor;
     }
 
-    // Send compact webcam frame every 2s so Gemini sees you with minimal latency impact
+    // Send compact webcam frame every 2s when AI isn't speaking and socket isn't congested
     const canvas = document.createElement('canvas');
     videoTimerRef.current = window.setInterval(() => {
       const video = localVideoRef.current;
-      if (!camEnabledRef.current || !video || video.videoWidth === 0 || ws.readyState !== WebSocket.OPEN) return;
+      if (
+        !camEnabledRef.current ||
+        !video ||
+        video.videoWidth === 0 ||
+        ws.readyState !== WebSocket.OPEN ||
+        aiSpeakingRef.current ||
+        ws.bufferedAmount > 32768
+      ) {
+        return;
+      }
       canvas.width = 256;
       canvas.height = 144;
       const ctx = canvas.getContext('2d');
@@ -515,9 +614,22 @@ export default function App() {
           ))}
         </div>
 
-        <button className="icon-btn" onClick={() => setSettingsOpen(true)} aria-label="Cài đặt">
-          <Settings size={18} />
-        </button>
+        <div className="header-actions">
+          <button
+            type="button"
+            className="user-pill-btn"
+            onClick={() => setAuthOpen(true)}
+            title={currentUser ? currentUser.email : 'Đăng nhập'}
+          >
+            <UserCircle2 size={16} />
+            <span>
+              {currentUser && !currentUser.isLocalFallback ? currentUser.name : 'Đăng nhập'}
+            </span>
+          </button>
+          <button className="icon-btn" onClick={() => setSettingsOpen(true)} aria-label="Cài đặt">
+            <Settings size={18} />
+          </button>
+        </div>
       </header>
 
       {error && <div className="error-banner">{error}</div>}
@@ -559,7 +671,7 @@ export default function App() {
                 className="tavus-frame"
                 allow="camera; microphone; autoplay; display-capture"
               />
-            ) : !simliActive && status === 'idle' ? (
+            ) : !simliActive && (status === 'idle' || simliUnavailable) ? (
               <div className="teacher-poster">
                 <picture key={persona.id}>
                   <source srcSet={`/images/${persona.simliFaceId}.avif`} type="image/avif" />
@@ -574,7 +686,13 @@ export default function App() {
                   <div className="persona-name">{persona.name}</div>
                   <div className="persona-role">{persona.role}</div>
                   <div className="persona-tagline">{persona.tagline}</div>
-                  <div className="status-badge">Bấm &quot;Bắt đầu học&quot; để gặp giáo viên</div>
+                  <div className="status-badge">
+                    {status === 'live'
+                      ? 'Đang trò chuyện bằng giọng nói'
+                      : status === 'connecting'
+                        ? 'Đang kết nối với giáo viên...'
+                        : 'Bấm "Bắt đầu học" để gặp giáo viên'}
+                  </div>
                 </div>
               </div>
             ) : !simliActive ? (
@@ -685,7 +803,7 @@ export default function App() {
           </button>
 
           {status === 'live' ? (
-            <button className="call-btn hangup" onClick={stopCall}>
+            <button className="call-btn hangup" onClick={handleEndCall}>
               <PhoneOff size={18} />
               <span>Kết thúc</span>
             </button>
@@ -717,6 +835,24 @@ export default function App() {
           setSettings((prev) => ({ ...prev, simliFaceId: '' }));
         }}
         callActive={status === 'live' || status === 'connecting'}
+        isAdmin={Boolean(currentUser?.isAdmin)}
+        userName={currentUser?.name || null}
+        authEnabled={authCaps.enabled}
+        isLocalFallback={Boolean(currentUser?.isLocalFallback)}
+        onOpenAuth={() => setAuthOpen(true)}
+        onLogout={async () => {
+          await authClient.signOut();
+          loadMe();
+          setSettingsOpen(false);
+        }}
+      />
+
+      <AuthModal
+        open={authOpen}
+        onClose={() => setAuthOpen(false)}
+        googleEnabled={authCaps.googleEnabled}
+        authEnabled={authCaps.enabled}
+        onSuccess={loadMe}
       />
     </div>
   );
