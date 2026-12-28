@@ -791,27 +791,83 @@ export default function App() {
 
   const switchCamera = async () => {
     const nextFacing: 'user' | 'environment' = facingMode === 'user' ? 'environment' : 'user';
-    setFacingMode(nextFacing);
     const stream = mediaStreamRef.current;
-    if (!stream || !camEnabledRef.current) return;
+    if (!stream || !camEnabledRef.current) {
+      setFacingMode(nextFacing);
+      return;
+    }
+
+    const oldVideoTracks = stream.getVideoTracks();
+    const oldDeviceId = oldVideoTracks[0]?.getSettings?.().deviceId;
+    const audioTracks = stream.getAudioTracks();
+
+    // Release active camera FIRST — required on mobile Safari/Chrome before opening the rear camera
+    oldVideoTracks.forEach((t) => {
+      t.stop();
+    });
+
+    const acquireCamera = async (): Promise<MediaStream> => {
+      try {
+        return await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: { exact: nextFacing }, width: { ideal: 640 }, height: { ideal: 360 } },
+        });
+      } catch {
+        // Fallback: pick another videoinput device (e.g. back lens or secondary webcam)
+        const devices = await navigator.mediaDevices.enumerateDevices().catch(() => []);
+        const cameras = devices.filter((d) => d.kind === 'videoinput');
+        const other =
+          cameras.find((d) =>
+            nextFacing === 'environment'
+              ? /back|rear|environment|sau/i.test(d.label)
+              : /front|user|trước/i.test(d.label),
+          ) || cameras.find((d) => d.deviceId && d.deviceId !== oldDeviceId);
+
+        if (other?.deviceId) {
+          return navigator.mediaDevices.getUserMedia({
+            video: { deviceId: { exact: other.deviceId }, width: { ideal: 640 }, height: { ideal: 360 } },
+          });
+        }
+
+        return navigator.mediaDevices.getUserMedia({
+          video: { facingMode: { ideal: nextFacing }, width: { ideal: 640 }, height: { ideal: 360 } },
+        });
+      }
+    };
 
     try {
-      const newCamStream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: { ideal: nextFacing }, width: 640, height: 360 },
-      });
+      const newCamStream = await acquireCamera();
       const newTrack = newCamStream.getVideoTracks()[0];
-      if (!newTrack) return;
+      if (!newTrack) throw new Error('Không tìm thấy camera khác.');
 
-      stream.getVideoTracks().forEach((t) => {
-        t.stop();
-        stream.removeTrack(t);
-      });
-      stream.addTrack(newTrack);
+      const actualFacing = newTrack.getSettings?.().facingMode;
+      setFacingMode(actualFacing === 'environment' || actualFacing === 'user' ? actualFacing : nextFacing);
+
+      const nextStream = new MediaStream([...audioTracks, newTrack]);
+      mediaStreamRef.current = nextStream;
       if (localVideoRef.current) {
-        localVideoRef.current.srcObject = stream;
+        localVideoRef.current.srcObject = nextStream;
+        void localVideoRef.current.play().catch(() => {});
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Không đổi được camera trước/sau.');
+      // Re-open default camera so the user isn't left with a blank frame
+      try {
+        const fallback = await navigator.mediaDevices.getUserMedia({
+          video: { width: { ideal: 640 }, height: { ideal: 360 } },
+        });
+        const fbTrack = fallback.getVideoTracks()[0];
+        if (fbTrack) {
+          const nextStream = new MediaStream([...audioTracks, fbTrack]);
+          mediaStreamRef.current = nextStream;
+          if (localVideoRef.current) {
+            localVideoRef.current.srcObject = nextStream;
+            void localVideoRef.current.play().catch(() => {});
+          }
+        }
+      } catch {
+        setCamEnabled(false);
+        camEnabledRef.current = false;
+      }
     }
   };
 
