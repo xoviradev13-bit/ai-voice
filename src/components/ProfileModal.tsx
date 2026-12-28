@@ -160,16 +160,6 @@ export function ProfileModal({
           </div>
 
           <div className="field">
-            <label>Link ảnh Avatar (tùy chọn)</label>
-            <input
-              type="text"
-              placeholder="https://... hoặc dùng nút Tải ảnh lên"
-              value={form.avatarUrl}
-              onChange={(e) => setForm((prev) => ({ ...prev, avatarUrl: e.target.value }))}
-            />
-          </div>
-
-          <div className="field">
             <label>Tên hiển thị</label>
             <input
               type="text"

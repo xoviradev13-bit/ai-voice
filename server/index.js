@@ -31,6 +31,7 @@ import {
   markKeyCooldown,
 } from './store.js';
 import { auth, authHandler, getSessionUser, getAuthCapabilities } from './auth.js';
+import { storageConfigured, uploadImageDataUrl } from './storage.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -96,6 +97,7 @@ app.get('/api/config', async (_req, res) => {
         (AVATAR_PROVIDER === 'heygen' && Boolean(process.env.HEYGEN_API_KEY)) ||
         (AVATAR_PROVIDER === 'tavus' && Boolean(process.env.TAVUS_API_KEY && process.env.TAVUS_REPLICA_ID)),
       databaseConfigured: hasDatabase,
+      storageConfigured,
       pgVectorEnabled: isPgVectorEnabled(),
       auth: getAuthCapabilities(),
     });
@@ -137,9 +139,17 @@ app.put('/api/profile', async (req, res) => {
   const user = await resolveUser(req);
   if (!user) return res.status(401).json({ error: 'Vui lòng đăng nhập.' });
   try {
-    const avatarUrl = String(req.body?.avatarUrl || '');
-    if (avatarUrl.length > 1_500_000) {
-      return res.status(400).json({ error: 'Ảnh avatar quá lớn (tối đa ~1MB).' });
+    let avatarUrl = String(req.body?.avatarUrl || '');
+    if (avatarUrl.length > 2_000_000) {
+      return res.status(400).json({ error: 'Ảnh avatar quá lớn (tối đa ~1.5MB).' });
+    }
+    if (avatarUrl.startsWith('data:image/')) {
+      const uploaded = await uploadImageDataUrl({
+        dataUrl: avatarUrl,
+        folder: 'avatars',
+        userId: user.id,
+      });
+      avatarUrl = uploaded.url;
     }
     const saved = await saveUserProfile(user.id, {
       displayName: req.body?.displayName ?? user.name,
@@ -151,6 +161,22 @@ app.put('/api/profile', async (req, res) => {
     return res.json(saved);
   } catch (err) {
     return res.status(500).json({ error: err instanceof Error ? err.message : 'Profile save error' });
+  }
+});
+
+app.post('/api/upload/image', async (req, res) => {
+  const user = await resolveUser(req);
+  if (!user) return res.status(401).json({ error: 'Vui lòng đăng nhập.' });
+  try {
+    const dataUrl = String(req.body?.dataUrl || '');
+    const folder = req.body?.folder === 'avatars' ? 'avatars' : 'chat';
+    if (!dataUrl.startsWith('data:image/')) {
+      return res.status(400).json({ error: 'Dữ liệu ảnh không hợp lệ.' });
+    }
+    const result = await uploadImageDataUrl({ dataUrl, folder, userId: user.id });
+    return res.json(result);
+  } catch (err) {
+    return res.status(500).json({ error: err instanceof Error ? err.message : 'Upload error' });
   }
 });
 
@@ -229,6 +255,9 @@ app.post('/api/memory/:personaId/summarize', async (req, res) => {
       speaker: t.speaker,
       name: t.speaker === 'ai' ? personaName : user.name || 'Học sinh',
       text: t.text.trim(),
+      ...(typeof t.imageUrl === 'string' && /^https?:\/\//.test(t.imageUrl)
+        ? { imageUrl: t.imageUrl }
+        : {}),
     }));
   const cleanMessages = fullMessages.slice(-40);
   const lines = cleanMessages.map((m) => `${m.name}: ${m.text}`);
@@ -820,6 +849,7 @@ initDatabase().finally(() => {
   server.listen(PORT, '0.0.0.0', () => {
     console.log(`Realistic Voice server listening on http://0.0.0.0:${PORT}`);
     console.log(`  Database / Better Auth: ${hasDatabase ? 'enabled (Postgres)' : 'local fallback (JSON)'}`);
+    console.log(`  Supabase Storage:       ${storageConfigured ? 'enabled' : 'inline base64 fallback'}`);
     console.log(`  Avatar provider:        ${AVATAR_PROVIDER}`);
   });
 });

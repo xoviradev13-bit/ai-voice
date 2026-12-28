@@ -692,7 +692,18 @@ export default function App() {
     try {
       const { dataUrl, base64 } = await fileToCompressedJpeg(file, 1024);
       const caption = textInput.trim() || 'Em gửi thầy/cô xem ảnh này ạ!';
-      appendTranscript('you', caption, dataUrl);
+      const entryId = `${Date.now()}-${Math.random()}`;
+      const newEntry: TranscriptEntry = {
+        id: entryId,
+        speaker: 'you',
+        text: caption,
+        imageUrl: dataUrl,
+        timestamp: Date.now(),
+      };
+      fullTranscriptRef.current = [...fullTranscriptRef.current, newEntry];
+      setTranscript((prev) => [...prev, newEntry].slice(-40));
+
+      // Send immediately to Gemini Live for zero latency
       if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
         wsRef.current.send(
           JSON.stringify({
@@ -706,6 +717,26 @@ export default function App() {
         appendTranscript('system', 'Hãy bấm "Bắt đầu học" để thầy/cô xem và giải thích ảnh này.');
       }
       setTextInput('');
+
+      // Upload to Supabase Storage in the background so call_transcripts keeps a permanent URL
+      void fetch('/api/upload/image', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ dataUrl, folder: 'chat' }),
+      })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((uploaded) => {
+          if (uploaded?.storage === 'supabase' && uploaded.url) {
+            fullTranscriptRef.current = fullTranscriptRef.current.map((item) =>
+              item.id === entryId ? { ...item, imageUrl: uploaded.url } : item,
+            );
+            setTranscript((prev) =>
+              prev.map((item) => (item.id === entryId ? { ...item, imageUrl: uploaded.url } : item)),
+            );
+          }
+        })
+        .catch(() => {});
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Không tải được ảnh.');
     }
