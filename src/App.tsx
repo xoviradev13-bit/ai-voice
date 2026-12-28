@@ -4,6 +4,7 @@ import {
   MicOff,
   Video,
   VideoOff,
+  SwitchCamera,
   Phone,
   PhoneOff,
   Settings,
@@ -12,10 +13,14 @@ import {
   Sparkles,
   Camera,
   UserCircle2,
+  ImagePlus,
+  X,
 } from 'lucide-react';
 import { SimliClient, LogLevel } from 'simli-client';
 import {
   PERSONAS,
+  buildPersonaGreeting,
+  buildPersonaPrompt,
   type CallStatus,
   type Persona,
   type ServerConfig,
@@ -28,6 +33,7 @@ import { authClient } from './lib/authClient';
 import { ReactiveAvatar } from './components/ReactiveAvatar';
 import { SettingsModal } from './components/SettingsModal';
 import { AuthModal } from './components/AuthModal';
+import { ProfileModal, type UserProfile } from './components/ProfileModal';
 
 type AppUser = {
   id: string;
@@ -55,22 +61,62 @@ const DEFAULT_SETTINGS: UserSettings = {
   tavusReplicaId: '',
 };
 
+const DEFAULT_PROFILE: UserProfile = {
+  displayName: '',
+  avatarUrl: '',
+  gender: '',
+  grade: '',
+  interests: '',
+};
+
+function fileToCompressedJpeg(file: File, maxSize = 1024): Promise<{ dataUrl: string; base64: string }> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('Không đọc được ảnh.'));
+    reader.onload = () => {
+      const img = new Image();
+      img.onerror = () => reject(new Error('File không phải ảnh hợp lệ.'));
+      img.onload = () => {
+        const scale = Math.min(1, maxSize / Math.max(img.width, img.height));
+        const w = Math.max(1, Math.round(img.width * scale));
+        const h = Math.max(1, Math.round(img.height * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return reject(new Error('Canvas error'));
+        ctx.drawImage(img, 0, 0, w, h);
+        const dataUrl = canvas.toDataURL('image/jpeg', 0.8);
+        resolve({ dataUrl, base64: dataUrl.split(',')[1] || '' });
+      };
+      img.src = String(reader.result);
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
 export default function App() {
   const [persona, setPersona] = useState<Persona>(PERSONAS[0]);
   const [status, setStatus] = useState<CallStatus>('idle');
   const [error, setError] = useState<string | null>(null);
   const [micEnabled, setMicEnabled] = useState(true);
   const [camEnabled, setCamEnabled] = useState(true);
+  const [facingMode, setFacingMode] = useState<'user' | 'environment'>('user');
   const micEnabledRef = useRef(true);
   const camEnabledRef = useRef(true);
-  const [showTranscript, setShowTranscript] = useState(true);
+  const [showTranscript, setShowTranscript] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth > 960 : true,
+  );
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [authOpen, setAuthOpen] = useState(false);
+  const [profileOpen, setProfileOpen] = useState(false);
   const [currentUser, setCurrentUser] = useState<AppUser | null>(null);
+  const [userProfile, setUserProfile] = useState<UserProfile>(DEFAULT_PROFILE);
   const [authCaps, setAuthCaps] = useState<AuthCaps>({ enabled: false, googleEnabled: false });
   const [settings, setSettings] = useState<UserSettings>(DEFAULT_SETTINGS);
   const [serverConfig, setServerConfig] = useState<ServerConfig | null>(null);
   const transcriptRef = useRef<TranscriptEntry[]>([]);
+  const chatImageInputRef = useRef<HTMLInputElement | null>(null);
   const [tavusUrl, setTavusUrl] = useState<string | null>(null);
   const [simliActive, setSimliActive] = useState(false);
   const [simliUnavailable, setSimliUnavailable] = useState(false);
@@ -80,7 +126,7 @@ export default function App() {
     {
       id: 'welcome',
       speaker: 'system',
-      text: 'Chọn thầy/cô ở thanh phía trên và bấm "Bắt đầu học" để trò chuyện trực tiếp cùng em Huyền.',
+      text: 'Chọn thầy/cô ở thanh phía trên và bấm "Bắt đầu học" để trò chuyện trực tiếp.',
       timestamp: Date.now(),
     },
   ]);
@@ -101,31 +147,53 @@ export default function App() {
   const audioCtxRef = useRef<AudioContext | null>(null);
   const processorRef = useRef<AudioNode | null>(null);
   const videoTimerRef = useRef<number | null>(null);
+  const autoSaveTimerRef = useRef<number | null>(null);
+  const memorySavePromiseRef = useRef<Promise<void> | null>(null);
+  const sessionIdRef = useRef<string | null>(null);
+  const fullTranscriptRef = useRef<TranscriptEntry[]>([]);
 
-  const appendTranscript = useCallback((speaker: TranscriptEntry['speaker'], text: string) => {
-    setTranscript((prev) => {
-      const last = prev[prev.length - 1];
-      if (last && last.speaker === speaker && speaker !== 'system') {
-        const updated = [...prev];
-        updated[updated.length - 1] = {
-          ...last,
-          text: `${last.text}${text}`,
-          timestamp: Date.now(),
-        };
-        return updated;
-      }
-      return [
-        ...prev.slice(-40),
-        { id: `${Date.now()}-${Math.random()}`, speaker, text, timestamp: Date.now() },
-      ];
-    });
-  }, []);
+  const appendTranscript = useCallback(
+    (speaker: TranscriptEntry['speaker'], text: string, imageUrl?: string) => {
+      const appendTo = (list: TranscriptEntry[], maxLen?: number) => {
+        const last = list[list.length - 1];
+        if (last && last.speaker === speaker && speaker !== 'system' && !imageUrl && !last.imageUrl) {
+          const updated = [...list];
+          updated[updated.length - 1] = {
+            ...last,
+            text: `${last.text}${text}`,
+            timestamp: Date.now(),
+          };
+          return updated;
+        }
+        const next = [
+          ...list,
+          { id: `${Date.now()}-${Math.random()}`, speaker, text, imageUrl, timestamp: Date.now() },
+        ];
+        return maxLen ? next.slice(-maxLen) : next;
+      };
+
+      fullTranscriptRef.current = appendTo(fullTranscriptRef.current);
+      setTranscript((prev) => appendTo(prev, 40));
+    },
+    [],
+  );
 
   const loadMe = useCallback(() => {
     fetch('/api/me', { credentials: 'include' })
       .then((r) => r.json())
       .then((data) => {
         setCurrentUser(data.user || null);
+        if (data.profile) {
+          setUserProfile({
+            displayName: data.profile.displayName || data.user?.name || '',
+            avatarUrl: data.profile.avatarUrl || '',
+            gender: data.profile.gender || '',
+            grade: data.profile.grade || '',
+            interests: data.profile.interests || '',
+          });
+        } else if (data.user?.name) {
+          setUserProfile((prev) => ({ ...prev, displayName: data.user.name }));
+        }
         if (data.auth) setAuthCaps(data.auth);
       })
       .catch(() => {});
@@ -200,29 +268,71 @@ export default function App() {
     setStatus('idle');
   }, []);
 
-  const handleEndCall = useCallback(() => {
-    const snapshot = [...transcriptRef.current];
-    const activePersona = persona;
-    stopCall();
-
-    const spokenLines = snapshot.filter((t) => t.speaker === 'you' || t.speaker === 'ai');
-    if (spokenLines.length >= 2) {
-      appendTranscript('system', `Đang lưu trí nhớ buổi học với ${activePersona.name}...`);
-      fetch(`/api/memory/${activePersona.id}/summarize`, {
+  const saveMemorySnapshot = useCallback(
+    (activePersona: Persona, snapshot: TranscriptEntry[], autoSave: boolean, sessionId?: string | null) => {
+      const spokenLines = snapshot.filter((t) => t.speaker === 'you' || t.speaker === 'ai');
+      if (spokenLines.length < 2) return Promise.resolve();
+      if (!autoSave) {
+        appendTranscript('system', `Đang lưu trí nhớ buổi học với ${activePersona.name}...`);
+      }
+      const p = fetch(`/api/memory/${activePersona.id}/summarize`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         credentials: 'include',
-        body: JSON.stringify({ personaName: activePersona.name, transcript: snapshot }),
+        body: JSON.stringify({
+          personaName: activePersona.name,
+          transcript: snapshot,
+          autoSave,
+          sessionId: sessionId || undefined,
+        }),
       })
         .then((r) => r.json())
         .then((data) => {
-          if (data?.summary) {
-            appendTranscript('system', `Đã lưu trí nhớ buổi học với ${activePersona.name}.`);
+          if (data?.summary && !autoSave) {
+            appendTranscript('system', `Đã lưu trí nhớ & toàn bộ hội thoại với ${activePersona.name}.`);
           }
         })
-        .catch(() => {});
+        .catch(() => {})
+        .finally(() => {
+          if (memorySavePromiseRef.current === p) {
+            memorySavePromiseRef.current = null;
+          }
+        });
+      memorySavePromiseRef.current = p;
+      return p;
+    },
+    [appendTranscript],
+  );
+
+  const handleEndCall = useCallback(() => {
+    const snapshot = [...(fullTranscriptRef.current.length ? fullTranscriptRef.current : transcriptRef.current)];
+    const activePersona = persona;
+    const activeSessionId = sessionIdRef.current;
+    sessionIdRef.current = null;
+    stopCall();
+    void saveMemorySnapshot(activePersona, snapshot, false, activeSessionId);
+  }, [persona, stopCall, saveMemorySnapshot]);
+
+  // Auto-save memory & full transcript every 2 minutes during an active call
+  useEffect(() => {
+    if (status !== 'live') {
+      if (autoSaveTimerRef.current) {
+        window.clearInterval(autoSaveTimerRef.current);
+        autoSaveTimerRef.current = null;
+      }
+      return;
     }
-  }, [persona, stopCall, appendTranscript]);
+    autoSaveTimerRef.current = window.setInterval(() => {
+      const snapshot = [...(fullTranscriptRef.current.length ? fullTranscriptRef.current : transcriptRef.current)];
+      void saveMemorySnapshot(persona, snapshot, true, sessionIdRef.current);
+    }, 120_000);
+    return () => {
+      if (autoSaveTimerRef.current) {
+        window.clearInterval(autoSaveTimerRef.current);
+        autoSaveTimerRef.current = null;
+      }
+    };
+  }, [status, persona, saveMemorySnapshot]);
 
   useEffect(() => stopCall, [stopCall]);
 
@@ -233,10 +343,25 @@ export default function App() {
     setSimliActive(false);
     setSimliUnavailable(false);
 
+    // Wait briefly for any in-flight memory save from the previous call so re-call always remembers
+    if (memorySavePromiseRef.current) {
+      await memorySavePromiseRef.current;
+    }
+
+    sessionIdRef.current = crypto.randomUUID ? crypto.randomUUID() : `sess-${Date.now()}`;
+    fullTranscriptRef.current = [];
+
     try {
       const protocol = window.location.protocol === 'https:' ? 'wss' : 'ws';
       const ws = new WebSocket(`${protocol}://${window.location.host}/ws/live`);
       wsRef.current = ws;
+
+      const effectiveProfile = {
+        ...userProfile,
+        displayName:
+          userProfile.displayName ||
+          (currentUser && !currentUser.isLocalFallback ? currentUser.name : ''),
+      };
 
       const geminiReadyPromise = new Promise<void>((resolve, reject) => {
         ws.onopen = () => {
@@ -247,7 +372,7 @@ export default function App() {
               model: settings.model,
               personaId: persona.id,
               voiceName: persona.voiceName,
-              systemInstruction: persona.systemInstruction,
+              systemInstruction: buildPersonaPrompt(persona, effectiveProfile),
             }),
           );
         };
@@ -352,7 +477,9 @@ export default function App() {
           noiseSuppression: true,
           autoGainControl: true,
         },
-        video: camEnabled ? { width: 640, height: 360 } : false,
+        video: camEnabled
+          ? { facingMode: { ideal: facingMode }, width: 640, height: 360 }
+          : false,
       });
 
       const avatarPromise = (async () => {
@@ -439,7 +566,7 @@ export default function App() {
         ws.send(
           JSON.stringify({
             type: 'text',
-            text: persona.greeting,
+            text: buildPersonaGreeting(persona, effectiveProfile),
           }),
         );
       }
@@ -558,6 +685,32 @@ export default function App() {
     setTextInput('');
   };
 
+  const handleChatImageUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    e.target.value = '';
+    try {
+      const { dataUrl, base64 } = await fileToCompressedJpeg(file, 1024);
+      const caption = textInput.trim() || 'Em gửi thầy/cô xem ảnh này ạ!';
+      appendTranscript('you', caption, dataUrl);
+      if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+        wsRef.current.send(
+          JSON.stringify({
+            type: 'image',
+            mimeType: 'image/jpeg',
+            data: base64,
+            text: caption,
+          }),
+        );
+      } else {
+        appendTranscript('system', 'Hãy bấm "Bắt đầu học" để thầy/cô xem và giải thích ảnh này.');
+      }
+      setTextInput('');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Không tải được ảnh.');
+    }
+  };
+
   const toggleMic = () => {
     setMicEnabled((prev) => {
       const next = !prev;
@@ -569,16 +722,71 @@ export default function App() {
     });
   };
 
-  const toggleCam = () => {
-    setCamEnabled((prev) => {
-      const next = !prev;
-      camEnabledRef.current = next;
-      mediaStreamRef.current?.getVideoTracks().forEach((t) => {
+  const toggleCam = async () => {
+    const next = !camEnabled;
+    setCamEnabled(next);
+    camEnabledRef.current = next;
+    const stream = mediaStreamRef.current;
+    if (!stream) return;
+
+    const existingTracks = stream.getVideoTracks();
+    if (existingTracks.length > 0) {
+      existingTracks.forEach((t) => {
         t.enabled = next;
       });
-      return next;
-    });
+      return;
+    }
+
+    // If the call started with camera off, acquire a camera track now
+    if (next) {
+      try {
+        const camStream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: { ideal: facingMode }, width: 640, height: 360 },
+        });
+        const newTrack = camStream.getVideoTracks()[0];
+        if (newTrack) {
+          stream.addTrack(newTrack);
+          if (localVideoRef.current) {
+            localVideoRef.current.srcObject = stream;
+          }
+        }
+      } catch (err) {
+        setCamEnabled(false);
+        camEnabledRef.current = false;
+        setError(err instanceof Error ? err.message : 'Không bật được camera.');
+      }
+    }
   };
+
+  const switchCamera = async () => {
+    const nextFacing: 'user' | 'environment' = facingMode === 'user' ? 'environment' : 'user';
+    setFacingMode(nextFacing);
+    const stream = mediaStreamRef.current;
+    if (!stream || !camEnabledRef.current) return;
+
+    try {
+      const newCamStream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: { ideal: nextFacing }, width: 640, height: 360 },
+      });
+      const newTrack = newCamStream.getVideoTracks()[0];
+      if (!newTrack) return;
+
+      stream.getVideoTracks().forEach((t) => {
+        t.stop();
+        stream.removeTrack(t);
+      });
+      stream.addTrack(newTrack);
+      if (localVideoRef.current) {
+        localVideoRef.current.srcObject = stream;
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Không đổi được camera trước/sau.');
+    }
+  };
+
+  const studentDisplayName =
+    userProfile.displayName ||
+    (currentUser && !currentUser.isLocalFallback ? currentUser.name : 'Học sinh');
 
   const getAudioLevel = useCallback(() => playerRef.current.getLevel(), []);
 
@@ -586,6 +794,14 @@ export default function App() {
     '--accent': persona.accent,
     '--accent-secondary': persona.secondary,
   } as React.CSSProperties;
+
+  const handleUserPillClick = () => {
+    if (currentUser && (!authCaps.enabled || !currentUser.isLocalFallback)) {
+      setProfileOpen(true);
+    } else {
+      setAuthOpen(true);
+    }
+  };
 
   return (
     <div className="app-shell" style={appStyle}>
@@ -618,12 +834,18 @@ export default function App() {
           <button
             type="button"
             className="user-pill-btn"
-            onClick={() => setAuthOpen(true)}
-            title={currentUser ? currentUser.email : 'Đăng nhập'}
+            onClick={handleUserPillClick}
+            title={currentUser ? `${studentDisplayName} · Mở hồ sơ` : 'Đăng nhập'}
           >
-            <UserCircle2 size={16} />
+            {userProfile.avatarUrl ? (
+              <img src={userProfile.avatarUrl} alt={studentDisplayName} className="user-pill-avatar" />
+            ) : (
+              <UserCircle2 size={16} />
+            )}
             <span>
-              {currentUser && !currentUser.isLocalFallback ? currentUser.name : 'Đăng nhập'}
+              {currentUser && (!authCaps.enabled || !currentUser.isLocalFallback)
+                ? studentDisplayName
+                : 'Đăng nhập'}
             </span>
           </button>
           <button className="icon-btn" onClick={() => setSettingsOpen(true)} aria-label="Cài đặt">
@@ -717,33 +939,83 @@ export default function App() {
           {/* Right Column: Student Camera + Live Transcript / Tips */}
           <div className="side-column">
             <div className="video-frame student-frame">
-              <video ref={localVideoRef} autoPlay muted playsInline className="user-video" />
-              {status === 'idle' && (
+              <video
+                ref={localVideoRef}
+                autoPlay
+                muted
+                playsInline
+                className={`user-video ${facingMode === 'environment' ? 'rear-cam' : ''}`}
+                style={{ opacity: status === 'live' && camEnabled ? 1 : 0 }}
+              />
+              {(status !== 'live' || !camEnabled) && (
                 <div className="student-placeholder">
-                  <Camera size={24} />
-                  <span>Camera của em Huyền</span>
+                  {userProfile.avatarUrl ? (
+                    <img
+                      src={userProfile.avatarUrl}
+                      alt={studentDisplayName}
+                      className="student-avatar-full"
+                    />
+                  ) : (
+                    <>
+                      <Camera size={28} />
+                      <span>Camera của {studentDisplayName}</span>
+                    </>
+                  )}
                 </div>
               )}
-              <span className="frame-label">Em Huyền {camEnabled ? '' : '(Tắt cam)'}</span>
+              <span className="frame-label">
+                {studentDisplayName} {camEnabled ? '' : '(Tắt cam)'}
+              </span>
             </div>
 
             {showTranscript ? (
-              <aside className="study-card">
+              <aside className="study-card chat-panel">
                 <div className="transcript-header">
                   <span>Hội thoại trực tiếp</span>
-                  <span>{persona.subject}</span>
+                  <div className="transcript-header-right">
+                    <span>{persona.subject}</span>
+                    <button
+                      type="button"
+                      className="mini-btn mobile-chat-close"
+                      onClick={() => setShowTranscript(false)}
+                      aria-label="Đóng hội thoại"
+                    >
+                      <X size={14} />
+                    </button>
+                  </div>
                 </div>
                 <div className="transcript-list">
                   {transcript.map((item) => (
                     <div key={item.id} className={`msg-row ${item.speaker}`}>
                       {item.speaker !== 'system' && (
-                        <span className="msg-speaker">{item.speaker === 'ai' ? persona.name : 'Em Huyền'}</span>
+                        <span className="msg-speaker">
+                          {item.speaker === 'ai' ? persona.name : studentDisplayName}
+                        </span>
+                      )}
+                      {item.imageUrl && (
+                        <img src={item.imageUrl} alt="Ảnh đính kèm" className="msg-image" />
                       )}
                       <span className="msg-text">{item.text}</span>
                     </div>
                   ))}
                 </div>
                 <div className="transcript-input">
+                  <input
+                    ref={chatImageInputRef}
+                    type="file"
+                    accept="image/*"
+                    style={{ display: 'none' }}
+                    onChange={handleChatImageUpload}
+                  />
+                  <button
+                    type="button"
+                    className="icon-btn upload-btn"
+                    onClick={() => chatImageInputRef.current?.click()}
+                    aria-label="Tải ảnh bài tập"
+                    title="Gửi ảnh bài tập"
+                  >
+                    <ImagePlus size={16} />
+                  </button>
                   <input
                     type="text"
                     placeholder="Gõ câu hỏi cho thầy/cô..."
@@ -759,7 +1031,7 @@ export default function App() {
                 </div>
               </aside>
             ) : (
-              <div className="study-card">
+              <div className="study-card tips-card">
                 <div className="tips-body">
                   <div>
                     <div className="tips-title">{persona.role}</div>
@@ -768,11 +1040,11 @@ export default function App() {
                   <div className="tips-list">
                     <div className="tip-item">
                       <Sparkles size={14} color={persona.accent} />
-                      <span>Nói trực tiếp hoặc giơ bài tập trước camera để hỏi.</span>
+                      <span>Nói trực tiếp, giơ bài tập trước camera hoặc gửi ảnh trong chat.</span>
                     </div>
                     <div className="tip-item">
                       <MessageSquare size={14} color={persona.accent} />
-                      <span>Bấm nút tin nhắn bên dưới để xem phụ đề hội thoại.</span>
+                      <span>Bấm nút tin nhắn bên dưới để mở khung hội thoại.</span>
                     </div>
                   </div>
                 </div>
@@ -800,6 +1072,15 @@ export default function App() {
             title="Bật/tắt camera"
           >
             {camEnabled ? <Video size={20} /> : <VideoOff size={20} />}
+          </button>
+
+          <button
+            className={`dock-btn ${facingMode === 'environment' ? 'active' : ''}`}
+            onClick={switchCamera}
+            aria-label="Đổi camera trước/sau"
+            title={facingMode === 'user' ? 'Chuyển sang camera sau' : 'Chuyển sang camera trước'}
+          >
+            <SwitchCamera size={20} />
           </button>
 
           {status === 'live' ? (
@@ -836,12 +1117,13 @@ export default function App() {
         }}
         callActive={status === 'live' || status === 'connecting'}
         isAdmin={Boolean(currentUser?.isAdmin)}
-        userName={currentUser?.name || null}
+        userName={studentDisplayName}
         authEnabled={authCaps.enabled}
         isLocalFallback={Boolean(currentUser?.isLocalFallback)}
         onOpenAuth={() => setAuthOpen(true)}
         onLogout={async () => {
           await authClient.signOut();
+          setUserProfile(DEFAULT_PROFILE);
           loadMe();
           setSettingsOpen(false);
         }}
@@ -853,6 +1135,28 @@ export default function App() {
         googleEnabled={authCaps.googleEnabled}
         authEnabled={authCaps.enabled}
         onSuccess={loadMe}
+      />
+
+      <ProfileModal
+        open={profileOpen}
+        onClose={() => setProfileOpen(false)}
+        userEmail={currentUser?.email || null}
+        profile={{
+          ...userProfile,
+          displayName: userProfile.displayName || currentUser?.name || '',
+        }}
+        onSaved={(next) => {
+          setUserProfile(next);
+          if (currentUser && next.displayName) {
+            setCurrentUser({ ...currentUser, name: next.displayName });
+          }
+        }}
+        canLogout={Boolean(authCaps.enabled && currentUser && !currentUser.isLocalFallback)}
+        onLogout={async () => {
+          await authClient.signOut();
+          setUserProfile(DEFAULT_PROFILE);
+          loadMe();
+        }}
       />
     </div>
   );

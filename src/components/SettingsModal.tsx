@@ -1,11 +1,28 @@
 import { useEffect, useState } from 'react';
-import { X, Brain, Trash2, KeyRound, Plus, Power, Users } from 'lucide-react';
+import { X, Brain, Trash2, KeyRound, Plus, Power, Users, Search } from 'lucide-react';
 import type { Persona } from '../types';
 
 type MemoryData = {
   summary: string;
   recentSessions: { date: string; note: string }[];
   updatedAt: string | null;
+};
+
+type ArchivedSession = {
+  id: string;
+  sessionDate: string;
+  summary: string;
+  messageCount: number;
+  indexed?: boolean;
+  transcript: { speaker: string; name?: string; text: string }[];
+};
+
+type SearchHit = {
+  id: string;
+  sessionDate: string;
+  summary: string;
+  similarity: number | null;
+  excerpt: string;
 };
 
 type ApiKeyRow = {
@@ -50,6 +67,12 @@ export function SettingsModal({
 }: Props) {
   const [tab, setTab] = useState<'teachers' | 'memory' | 'keys'>('teachers');
   const [memory, setMemory] = useState<MemoryData | null>(null);
+  const [sessions, setSessions] = useState<ArchivedSession[]>([]);
+  const [pgVectorEnabled, setPgVectorEnabled] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [searchHits, setSearchHits] = useState<SearchHit[] | null>(null);
+  const [searchMode, setSearchMode] = useState<string>('');
+  const [expandedSessionId, setExpandedSessionId] = useState<string | null>(null);
   const [memLoading, setMemLoading] = useState(false);
 
   const [keys, setKeys] = useState<ApiKeyRow[]>([]);
@@ -62,13 +85,40 @@ export function SettingsModal({
 
   const loadMemory = async () => {
     setMemLoading(true);
+    setSearchHits(null);
     try {
-      const res = await fetch(`/api/memory/${selectedPersona.id}`, { credentials: 'include' });
-      if (res.ok) {
-        setMemory(await res.json());
+      const [memRes, sessRes] = await Promise.all([
+        fetch(`/api/memory/${selectedPersona.id}`, { credentials: 'include' }),
+        fetch(`/api/memory/${selectedPersona.id}/sessions?limit=15`, { credentials: 'include' }),
+      ]);
+      if (memRes.ok) {
+        setMemory(await memRes.json());
+      }
+      if (sessRes.ok) {
+        const sData = await sessRes.json();
+        setSessions(sData.sessions || []);
+        setPgVectorEnabled(Boolean(sData.pgVectorEnabled));
       }
     } finally {
       setMemLoading(false);
+    }
+  };
+
+  const handleSearchMemory = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const q = searchQuery.trim();
+    if (!q) {
+      setSearchHits(null);
+      return;
+    }
+    const res = await fetch(
+      `/api/memory/${selectedPersona.id}/search?q=${encodeURIComponent(q)}&limit=5`,
+      { credentials: 'include' },
+    );
+    if (res.ok) {
+      const data = await res.json();
+      setSearchHits(data.results || []);
+      setSearchMode(data.mode || '');
     }
   };
 
@@ -99,6 +149,9 @@ export function SettingsModal({
   const handleClearMemory = async () => {
     await fetch(`/api/memory/${selectedPersona.id}`, { method: 'DELETE', credentials: 'include' });
     setMemory({ summary: '', recentSessions: [], updatedAt: null });
+    setSessions([]);
+    setSearchHits(null);
+    setSearchQuery('');
   };
 
   const handleAddKey = async (e: React.FormEvent) => {
@@ -226,35 +279,104 @@ export function SettingsModal({
 
         {tab === 'memory' && (
           <div className="memory-panel">
+            <form className="memory-search-form" onSubmit={handleSearchMemory}>
+              <input
+                type="text"
+                placeholder={`Tìm lại chi tiết buổi học cũ (${pgVectorEnabled ? 'pgvector' : 'text'})...`}
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+              />
+              <button type="submit" className="primary-btn icon-text-btn">
+                <Search size={14} />
+                <span>Tìm</span>
+              </button>
+            </form>
+
+            {searchHits && (
+              <div className="memory-box">
+                <div className="memory-title">
+                  Kết quả tìm kiếm ({searchHits.length} · {searchMode})
+                </div>
+                {searchHits.length === 0 ? (
+                  <p className="modal-hint">Không tìm thấy đoạn hội thoại phù hợp.</p>
+                ) : (
+                  <div className="memory-sessions-list">
+                    {searchHits.map((hit) => (
+                      <div key={hit.id} className="memory-session-item">
+                        <div className="memory-session-head">
+                          <strong>{hit.sessionDate}</strong>
+                          {hit.similarity !== null && (
+                            <span className="key-meta">
+                              {Math.round(hit.similarity * 100)}% khớp
+                            </span>
+                          )}
+                        </div>
+                        <div className="memory-excerpt">{hit.excerpt}</div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
             {memLoading ? (
               <p className="modal-hint">Đang tải bộ nhớ...</p>
-            ) : memory?.summary ? (
+            ) : memory?.summary || sessions.length > 0 ? (
               <>
-                <div className="memory-box">
-                  <div className="memory-title">Tóm tắt tích lũy</div>
-                  <div className="memory-text">{memory.summary}</div>
-                </div>
-                {memory.recentSessions?.length > 0 && (
+                {memory?.summary && (
                   <div className="memory-box">
-                    <div className="memory-title">Các buổi học gần đây</div>
-                    <ul className="memory-list">
-                      {memory.recentSessions.map((s, i) => (
-                        <li key={i}>
-                          <strong>{s.date}:</strong> {s.note}
-                        </li>
-                      ))}
-                    </ul>
+                    <div className="memory-title">Tóm tắt tích lũy</div>
+                    <div className="memory-text">{memory.summary}</div>
+                  </div>
+                )}
+                {sessions.length > 0 && (
+                  <div className="memory-box">
+                    <div className="memory-title">
+                      Lịch sử hội thoại đầy đủ ({sessions.length} buổi)
+                    </div>
+                    <div className="memory-sessions-list">
+                      {sessions.map((s) => {
+                        const expanded = expandedSessionId === s.id;
+                        return (
+                          <div key={s.id} className="memory-session-item">
+                            <button
+                              type="button"
+                              className="memory-session-toggle"
+                              onClick={() => setExpandedSessionId(expanded ? null : s.id)}
+                            >
+                              <span>
+                                <strong>{s.sessionDate}:</strong> {s.summary || 'Buổi học'}
+                              </span>
+                              <span className="key-meta">
+                                {s.messageCount} câu {s.indexed ? '· vector' : ''}
+                              </span>
+                            </button>
+                            {expanded && (
+                              <div className="memory-excerpt">
+                                {s.transcript
+                                  .map(
+                                    (m) =>
+                                      `${m.name || (m.speaker === 'ai' ? selectedPersona.name : 'Học sinh')}: ${m.text}`,
+                                  )
+                                  .join('\n')}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
                   </div>
                 )}
                 <button type="button" className="danger-outline-btn" onClick={handleClearMemory}>
                   <Trash2 size={14} />
-                  <span>Xóa bộ nhớ với {selectedPersona.name}</span>
+                  <span>Xóa bộ nhớ &amp; lịch sử với {selectedPersona.name}</span>
                 </button>
               </>
             ) : (
               <p className="modal-hint">
-                Chưa có trí nhớ nào với <strong>{selectedPersona.name}</strong>. Sau mỗi buổi học khi bấm{' '}
-                <strong>Kết thúc</strong>, AI sẽ tự động tóm tắt và lưu lại cho buổi sau!
+                Chưa có trí nhớ nào với <strong>{selectedPersona.name}</strong>. Sau mỗi buổi học (và tự động mỗi 2
+                phút), AI sẽ lưu lại cả tóm tắt lẫn toàn bộ nội dung hội thoại để tra cứu lại bằng{' '}
+                <code>pgvector</code>!
               </p>
             )}
           </div>

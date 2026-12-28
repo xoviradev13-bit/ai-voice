@@ -10,10 +10,18 @@ import { generateSimliSessionToken } from 'simli-client';
 import {
   hasDatabase,
   initDatabase,
+  isPgVectorEnabled,
+  getUserProfile,
+  saveUserProfile,
   getMemory,
   listMemories,
   saveMemory,
   deleteMemory,
+  generateEmbedding,
+  upsertCallTranscript,
+  setTranscriptEmbedding,
+  listCallTranscripts,
+  searchCallTranscripts,
   listApiKeysMasked,
   addApiKey,
   toggleApiKey,
@@ -88,6 +96,7 @@ app.get('/api/config', async (_req, res) => {
         (AVATAR_PROVIDER === 'heygen' && Boolean(process.env.HEYGEN_API_KEY)) ||
         (AVATAR_PROVIDER === 'tavus' && Boolean(process.env.TAVUS_API_KEY && process.env.TAVUS_REPLICA_ID)),
       databaseConfigured: hasDatabase,
+      pgVectorEnabled: isPgVectorEnabled(),
       auth: getAuthCapabilities(),
     });
   } catch (err) {
@@ -98,10 +107,51 @@ app.get('/api/config', async (_req, res) => {
 
 app.get('/api/me', async (req, res) => {
   const user = await resolveUser(req);
+  let profile = null;
+  if (user) {
+    try {
+      profile = await getUserProfile(user.id);
+    } catch {
+      profile = null;
+    }
+  }
   res.json({
     user,
+    profile,
     auth: getAuthCapabilities(),
   });
+});
+
+app.get('/api/profile', async (req, res) => {
+  const user = await resolveUser(req);
+  if (!user) return res.status(401).json({ error: 'Vui lòng đăng nhập.' });
+  try {
+    const profile = await getUserProfile(user.id);
+    return res.json(profile);
+  } catch (err) {
+    return res.status(500).json({ error: err instanceof Error ? err.message : 'Profile error' });
+  }
+});
+
+app.put('/api/profile', async (req, res) => {
+  const user = await resolveUser(req);
+  if (!user) return res.status(401).json({ error: 'Vui lòng đăng nhập.' });
+  try {
+    const avatarUrl = String(req.body?.avatarUrl || '');
+    if (avatarUrl.length > 1_500_000) {
+      return res.status(400).json({ error: 'Ảnh avatar quá lớn (tối đa ~1MB).' });
+    }
+    const saved = await saveUserProfile(user.id, {
+      displayName: req.body?.displayName ?? user.name,
+      avatarUrl,
+      gender: req.body?.gender || '',
+      grade: req.body?.grade || '',
+      interests: req.body?.interests || '',
+    });
+    return res.json(saved);
+  } catch (err) {
+    return res.status(500).json({ error: err instanceof Error ? err.message : 'Profile save error' });
+  }
 });
 
 // ---------- Memory API (per-user, per-teacher) ----------
@@ -139,16 +189,49 @@ app.delete('/api/memory/:personaId', async (req, res) => {
   }
 });
 
+app.get('/api/memory/:personaId/sessions', async (req, res) => {
+  const user = await resolveUser(req);
+  if (!user) return res.status(401).json({ error: 'Vui lòng đăng nhập.' });
+  try {
+    const limit = Number(req.query?.limit || 20);
+    const sessions = await listCallTranscripts(user.id, req.params.personaId, limit);
+    return res.json({ sessions, pgVectorEnabled: isPgVectorEnabled() });
+  } catch (err) {
+    return res.status(500).json({ error: err instanceof Error ? err.message : 'Session list error' });
+  }
+});
+
+app.get('/api/memory/:personaId/search', async (req, res) => {
+  const user = await resolveUser(req);
+  if (!user) return res.status(401).json({ error: 'Vui lòng đăng nhập.' });
+  try {
+    const q = String(req.query?.q || '').trim();
+    const limit = Number(req.query?.limit || 5);
+    const data = await searchCallTranscripts(user.id, req.params.personaId, q, limit);
+    return res.json(data);
+  } catch (err) {
+    return res.status(500).json({ error: err instanceof Error ? err.message : 'Search error' });
+  }
+});
+
 app.post('/api/memory/:personaId/summarize', async (req, res) => {
   const user = await resolveUser(req);
   if (!user) return res.status(401).json({ error: 'Vui lòng đăng nhập.' });
 
   const personaId = req.params.personaId;
   const personaName = String(req.body?.personaName || personaId);
+  const autoSave = Boolean(req.body?.autoSave);
+  const sessionId = req.body?.sessionId ? String(req.body.sessionId) : undefined;
   const transcript = Array.isArray(req.body?.transcript) ? req.body.transcript : [];
-  const lines = transcript
+  const fullMessages = transcript
     .filter((t) => t && (t.speaker === 'you' || t.speaker === 'ai') && t.text?.trim())
-    .map((t) => `${t.speaker === 'ai' ? personaName : user.name || 'Học sinh'}: ${t.text.trim()}`);
+    .map((t) => ({
+      speaker: t.speaker,
+      name: t.speaker === 'ai' ? personaName : user.name || 'Học sinh',
+      text: t.text.trim(),
+    }));
+  const cleanMessages = fullMessages.slice(-40);
+  const lines = cleanMessages.map((m) => `${m.name}: ${m.text}`);
 
   if (lines.length < 2) {
     return res.json({ skipped: true, reason: 'Hội thoại quá ngắn để lưu.' });
@@ -210,16 +293,44 @@ app.post('/api/memory/:personaId/summarize', async (req, res) => {
     }
 
     const today = new Date().toLocaleDateString('vi-VN');
-    const recentSessions = [
-      { date: today, note: String(parsed.sessionNote || 'Đã trò chuyện học tập.') },
-      ...(existing.recentSessions || []),
-    ].slice(0, 10);
+    const note = String(parsed.sessionNote || 'Đã trò chuyện học tập.');
+    const existingSessions = existing.recentSessions || [];
+    const recentSessions =
+      autoSave && existingSessions[0]?.date === today
+        ? [{ date: today, note }, ...existingSessions.slice(1)]
+        : [{ date: today, note }, ...existingSessions].slice(0, 10);
 
     const saved = await saveMemory(user.id, personaId, {
       summary: String(parsed.summary || existing.summary || '').trim(),
       recentSessions,
+      recentMessages: cleanMessages,
     });
-    return res.json(saved);
+
+    // Archive the full verbatim call script immediately (fast indexed upsert)
+    const archived = await upsertCallTranscript({
+      id: sessionId,
+      userId: user.id,
+      personaId,
+      sessionDate: today,
+      summary: note,
+      transcript: fullMessages,
+    });
+
+    // Return right away; generate & store pgvector embedding in the background so nothing slows down
+    res.json({ ...saved, sessionId: archived.id });
+
+    setImmediate(async () => {
+      try {
+        const embedInput = `${today} - ${note}\n${fullMessages.map((m) => `${m.name}: ${m.text}`).join('\n')}`;
+        const embedding = await generateEmbedding(embedInput);
+        if (embedding) {
+          await setTranscriptEmbedding(archived.id, embedding);
+        }
+      } catch (embErr) {
+        console.warn('[vector] background embed failed:', embErr.message);
+      }
+    });
+    return;
   } catch (err) {
     console.error('[memory/summarize] error:', err);
     return res.status(500).json({ error: err instanceof Error ? err.message : 'Memory error' });
@@ -419,20 +530,45 @@ wss.on('connection', (clientWs, req) => {
       const personaId = String(msg.personaId || 'co-hoai');
       let systemInstruction =
         msg.systemInstruction ||
-        'Bạn là cô Hoài, gia sư kèm học sinh lớp 6 cho em Huyền, đang gọi video trò chuyện trực tiếp bằng tiếng Việt với giọng điệu vui nhộn, ấm áp, dễ hiểu.';
+        'Bạn là cô Hoài, gia sư AI thân thiện, đang gọi video trò chuyện trực tiếp bằng tiếng Việt với giọng điệu vui nhộn, ấm áp, dễ hiểu. Hãy điều chỉnh cách giải thích phù hợp với thông tin và trình độ của học sinh.';
 
       // Resolve user from cookie headers so memory is scoped accurately per student
       const user = await resolveUser(req);
       if (user) {
         try {
-          const mem = await getMemory(user.id, personaId);
-          if (mem.summary) {
+          const [mem, profile] = await Promise.all([
+            getMemory(user.id, personaId),
+            getUserProfile(user.id).catch(() => null),
+          ]);
+          const studentName = profile?.displayName || user.name || 'Học sinh';
+          const profileLines = [];
+          if (profile?.displayName) profileLines.push(`- Tên: ${profile.displayName}`);
+          if (profile?.gender) profileLines.push(`- Giới tính: ${profile.gender}`);
+          if (profile?.grade) profileLines.push(`- Tuổi / Lớp: ${profile.grade}`);
+          if (profile?.interests) profileLines.push(`- Sở thích / Cách học phù hợp: ${profile.interests}`);
+          if (profileLines.length > 0) {
+            systemInstruction += `\n\n[THÔNG TIN CÁ NHÂN CỦA HỌC SINH]\n${profileLines.join('\n')}\nHãy xưng hô và lấy ví dụ phù hợp với thông tin này.`;
+          }
+          const hasMemory =
+            Boolean(mem.summary) || (Array.isArray(mem.recentMessages) && mem.recentMessages.length > 0);
+          if (hasMemory) {
             const recentText = (mem.recentSessions || [])
               .slice(0, 3)
               .map((s) => `- ${s.date}: ${s.note}`)
               .join('\n');
-            systemInstruction += `\n\n[TRÍ NHỚ CÁC BUỔI HỌC TRƯỚC CỦA ${user.name || 'HỌC SINH'}]\n${mem.summary}${recentText ? `\nBuổi gần nhất:\n${recentText}` : ''}\nHãy khéo léo nhớ và tiếp nối tự nhiên khi phù hợp, không cần đọc nguyên văn danh sách này.`;
+            const detailText = (mem.recentMessages || [])
+              .slice(-20)
+              .map((m) => `${m.name || (m.speaker === 'ai' ? personaId : studentName)}: ${m.text}`)
+              .join('\n');
+            systemInstruction += `\n\n[TRÍ NHỚ CÁC BUỔI HỌC TRƯỚC CỦA ${studentName}]`;
+            if (mem.summary) systemInstruction += `\nTóm tắt:\n${mem.summary}`;
+            if (recentText) systemInstruction += `\nCác buổi gần nhất:\n${recentText}`;
+            if (detailText) {
+              systemInstruction += `\n\n[CHI TIẾT ĐOẠN HỘI THOẠI GẦN NHẤT ĐỂ NHỚ RÕ]\n${detailText}`;
+            }
+            systemInstruction += `\nHãy khéo léo nhớ cả chi tiết cụ thể (bài tập, ví dụ, câu hỏi) và tiếp nối tự nhiên khi phù hợp, không cần đọc nguyên văn danh sách này.`;
           }
+          systemInstruction += `\nNếu học sinh hỏi về chi tiết cụ thể từ những buổi học cũ hơn, hãy gọi công cụ search_past_conversations(query) để tra cứu nhanh.`;
         } catch (err) {
           console.warn('[memory] load failed:', err.message);
         }
@@ -493,6 +629,27 @@ wss.on('connection', (clientWs, req) => {
                 },
                 inputAudioTranscription: {},
                 outputAudioTranscription: {},
+                tools: [
+                  {
+                    functionDeclarations: [
+                      {
+                        name: 'search_past_conversations',
+                        description:
+                          'Tìm kiếm các chi tiết, bài tập, ví dụ hoặc câu hỏi từ những buổi học cũ trước đây của học sinh này với giáo viên hiện tại. Chỉ gọi khi học sinh hỏi về chuyện/bài học cũ.',
+                        parameters: {
+                          type: 'OBJECT',
+                          properties: {
+                            query: {
+                              type: 'STRING',
+                              description: 'Từ khóa hoặc nội dung cần nhớ lại (tiếng Việt).',
+                            },
+                          },
+                          required: ['query'],
+                        },
+                      },
+                    ],
+                  },
+                ],
                 systemInstruction: {
                   parts: [{ text: systemInstruction }],
                 },
@@ -501,13 +658,46 @@ wss.on('connection', (clientWs, req) => {
           );
         });
 
-        ws.on('message', (data) => {
+        ws.on('message', async (data) => {
           try {
             const parsed = JSON.parse(data.toString());
             if (parsed.setupComplete && !setupDone) {
               setupDone = true;
               void markKeyUsed(candidate);
               safeSend({ type: 'ready', model, voiceName, keyLabel: candidate.label || 'key' });
+            }
+            // On-demand pgvector recall tool (0 latency impact on normal turns)
+            if (parsed.toolCall?.functionCalls?.length && user) {
+              const responses = [];
+              for (const call of parsed.toolCall.functionCalls) {
+                if (call.name === 'search_past_conversations') {
+                  const query = String(call.args?.query || '');
+                  try {
+                    const found = await searchCallTranscripts(user.id, personaId, query, 3);
+                    responses.push({
+                      id: call.id,
+                      name: call.name,
+                      response: {
+                        mode: found.mode,
+                        matches: found.results.map((r) => ({
+                          date: r.sessionDate,
+                          summary: r.summary,
+                          excerpt: r.excerpt,
+                        })),
+                      },
+                    });
+                  } catch (toolErr) {
+                    responses.push({
+                      id: call.id,
+                      name: call.name,
+                      response: { error: toolErr instanceof Error ? toolErr.message : 'search failed' },
+                    });
+                  }
+                }
+              }
+              if (responses.length > 0 && ws.readyState === WebSocket.OPEN) {
+                ws.send(JSON.stringify({ toolResponse: { functionResponses: responses } }));
+              }
             }
             const parts = parsed?.serverContent?.modelTurn?.parts;
             if (awaitingTurn && Array.isArray(parts) && parts.some((p) => p.inlineData?.data)) {
@@ -580,6 +770,27 @@ wss.on('connection', (clientWs, req) => {
         geminiWs.send(
           JSON.stringify({
             realtimeInput: { text: msg.text },
+          }),
+        );
+      } else if (msg.type === 'image' && msg.data) {
+        // Send uploaded image + optional prompt directly as a user turn so Gemini sees & answers right away
+        const parts = [
+          {
+            inlineData: {
+              mimeType: msg.mimeType || 'image/jpeg',
+              data: msg.data,
+            },
+          },
+          {
+            text: msg.text || 'Hãy xem hình ảnh này và giải thích / hướng dẫn giúp em nhé.',
+          },
+        ];
+        geminiWs.send(
+          JSON.stringify({
+            clientContent: {
+              turns: [{ role: 'user', parts }],
+              turnComplete: true,
+            },
           }),
         );
       }

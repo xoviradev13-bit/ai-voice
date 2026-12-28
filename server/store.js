@@ -9,7 +9,12 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const DATA_DIR = path.resolve(__dirname, '../data');
 const MEMORY_FILE = path.join(DATA_DIR, 'memory.json');
+const TRANSCRIPTS_FILE = path.join(DATA_DIR, 'transcripts.json');
+const PROFILES_FILE = path.join(DATA_DIR, 'profiles.json');
 const KEYS_FILE = path.join(DATA_DIR, 'api_keys.json');
+const EMBED_MODEL = process.env.GEMINI_EMBEDDING_MODEL || 'gemini-embedding-001';
+
+let pgVectorEnabled = false;
 
 const DATABASE_URL = process.env.DATABASE_URL || '';
 
@@ -104,8 +109,19 @@ export async function initDatabase() {
         persona_id text not null,
         summary text not null default '',
         recent_sessions jsonb not null default '[]'::jsonb,
+        recent_messages jsonb not null default '[]'::jsonb,
         updated_at timestamptz not null default now(),
         primary key (user_id, persona_id)
+      );
+      alter table teacher_memories add column if not exists recent_messages jsonb not null default '[]'::jsonb;
+      create table if not exists user_profiles (
+        user_id text primary key,
+        display_name text not null default '',
+        avatar_url text not null default '',
+        gender text not null default '',
+        grade text not null default '',
+        interests text not null default '',
+        updated_at timestamptz not null default now()
       );
       create table if not exists api_keys (
         id text primary key,
@@ -120,10 +136,136 @@ export async function initDatabase() {
         created_at timestamptz not null default now()
       );
     `);
-    console.log('[db] Postgres tables verified.');
+
+    try {
+      await pool.query('create extension if not exists vector;');
+      pgVectorEnabled = true;
+    } catch (extErr) {
+      pgVectorEnabled = false;
+      console.warn('[db] pgvector extension unavailable, falling back to text search:', extErr.message);
+    }
+
+    await pool.query(`
+      create table if not exists call_transcripts (
+        id text primary key,
+        user_id text not null,
+        persona_id text not null,
+        session_date text not null,
+        summary text not null default '',
+        transcript jsonb not null default '[]'::jsonb,
+        ${pgVectorEnabled ? 'embedding vector(768),' : ''}
+        created_at timestamptz not null default now(),
+        updated_at timestamptz not null default now()
+      );
+      create index if not exists idx_call_transcripts_user_persona_updated
+        on call_transcripts (user_id, persona_id, updated_at desc);
+    `);
+
+    if (pgVectorEnabled) {
+      await pool.query(`
+        alter table call_transcripts add column if not exists embedding vector(768);
+        create index if not exists idx_call_transcripts_embedding_hnsw
+          on call_transcripts using hnsw (embedding vector_cosine_ops);
+      `);
+    }
+
+    console.log(`[db] Postgres tables verified (pgvector=${pgVectorEnabled}).`);
   } catch (err) {
     console.error('[db] Failed to initialize Postgres tables:', err.message);
   }
+}
+
+// ---------- User Profile Store ----------
+
+export async function getUserProfile(userId) {
+  if (pool) {
+    const { rows } = await pool.query(
+      'select user_id, display_name, avatar_url, gender, grade, interests, updated_at from user_profiles where user_id = $1',
+      [userId],
+    );
+    if (!rows[0]) {
+      return {
+        userId,
+        displayName: '',
+        avatarUrl: '',
+        gender: '',
+        grade: '',
+        interests: '',
+        updatedAt: null,
+      };
+    }
+    return {
+      userId: rows[0].user_id,
+      displayName: rows[0].display_name || '',
+      avatarUrl: rows[0].avatar_url || '',
+      gender: rows[0].gender || '',
+      grade: rows[0].grade || '',
+      interests: rows[0].interests || '',
+      updatedAt: rows[0].updated_at,
+    };
+  }
+  const all = readJsonFile(PROFILES_FILE, {});
+  return (
+    all[userId] || {
+      userId,
+      displayName: '',
+      avatarUrl: '',
+      gender: '',
+      grade: '',
+      interests: '',
+      updatedAt: null,
+    }
+  );
+}
+
+export async function saveUserProfile(userId, { displayName, avatarUrl, gender, grade, interests }) {
+  const updatedAt = new Date().toISOString();
+  const profile = {
+    userId,
+    displayName: String(displayName || '').trim().slice(0, 80),
+    avatarUrl: String(avatarUrl || '').trim(),
+    gender: String(gender || '').trim().slice(0, 20),
+    grade: String(grade || '').trim().slice(0, 60),
+    interests: String(interests || '').trim().slice(0, 400),
+    updatedAt,
+  };
+  if (pool) {
+    await pool.query(
+      `insert into user_profiles (user_id, display_name, avatar_url, gender, grade, interests, updated_at)
+       values ($1, $2, $3, $4, $5, $6, $7)
+       on conflict (user_id) do update
+         set display_name = excluded.display_name,
+             avatar_url = excluded.avatar_url,
+             gender = excluded.gender,
+             grade = excluded.grade,
+             interests = excluded.interests,
+             updated_at = excluded.updated_at`,
+      [
+        profile.userId,
+        profile.displayName,
+        profile.avatarUrl,
+        profile.gender,
+        profile.grade,
+        profile.interests,
+        updatedAt,
+      ],
+    );
+    // Sync display name & avatar URL into Better Auth user row if present
+    if (profile.displayName) {
+      await pool
+        .query('update "user" set "name" = $2, "updatedAt" = $3 where "id" = $1', [
+          userId,
+          profile.displayName,
+          updatedAt,
+        ])
+        .catch(() => {});
+    }
+  } else {
+    const all = readJsonFile(PROFILES_FILE, {});
+    all[userId] = profile;
+    writeJsonFile(PROFILES_FILE, all);
+  }
+  return profile;
 }
 
 // ---------- Memory Store ----------
@@ -131,29 +273,32 @@ export async function initDatabase() {
 export async function getMemory(userId, personaId) {
   if (pool) {
     const { rows } = await pool.query(
-      'select user_id, persona_id, summary, recent_sessions, updated_at from teacher_memories where user_id = $1 and persona_id = $2',
+      'select user_id, persona_id, summary, recent_sessions, recent_messages, updated_at from teacher_memories where user_id = $1 and persona_id = $2',
       [userId, personaId],
     );
-    if (!rows[0]) return { userId, personaId, summary: '', recentSessions: [], updatedAt: null };
+    if (!rows[0]) {
+      return { userId, personaId, summary: '', recentSessions: [], recentMessages: [], updatedAt: null };
+    }
     return {
       userId: rows[0].user_id,
       personaId: rows[0].persona_id,
       summary: rows[0].summary || '',
       recentSessions: Array.isArray(rows[0].recent_sessions) ? rows[0].recent_sessions : [],
+      recentMessages: Array.isArray(rows[0].recent_messages) ? rows[0].recent_messages : [],
       updatedAt: rows[0].updated_at,
     };
   }
   const all = readJsonFile(MEMORY_FILE, {});
   const rec = all[`${userId}::${personaId}`];
   return (
-    rec || { userId, personaId, summary: '', recentSessions: [], updatedAt: null }
+    rec || { userId, personaId, summary: '', recentSessions: [], recentMessages: [], updatedAt: null }
   );
 }
 
 export async function listMemories(userId) {
   if (pool) {
     const { rows } = await pool.query(
-      'select user_id, persona_id, summary, recent_sessions, updated_at from teacher_memories where user_id = $1',
+      'select user_id, persona_id, summary, recent_sessions, recent_messages, updated_at from teacher_memories where user_id = $1',
       [userId],
     );
     return rows.map((r) => ({
@@ -161,6 +306,7 @@ export async function listMemories(userId) {
       personaId: r.persona_id,
       summary: r.summary || '',
       recentSessions: Array.isArray(r.recent_sessions) ? r.recent_sessions : [],
+      recentMessages: Array.isArray(r.recent_messages) ? r.recent_messages : [],
       updatedAt: r.updated_at,
     }));
   }
@@ -168,17 +314,20 @@ export async function listMemories(userId) {
   return Object.values(all).filter((r) => r.userId === userId);
 }
 
-export async function saveMemory(userId, personaId, { summary, recentSessions }) {
+export async function saveMemory(userId, personaId, { summary, recentSessions, recentMessages }) {
   const updatedAt = new Date().toISOString();
+  const safeSessions = recentSessions || [];
+  const safeMessages = recentMessages || [];
   if (pool) {
     await pool.query(
-      `insert into teacher_memories (user_id, persona_id, summary, recent_sessions, updated_at)
-       values ($1, $2, $3, $4::jsonb, $5)
+      `insert into teacher_memories (user_id, persona_id, summary, recent_sessions, recent_messages, updated_at)
+       values ($1, $2, $3, $4::jsonb, $5::jsonb, $6)
        on conflict (user_id, persona_id) do update
          set summary = excluded.summary,
              recent_sessions = excluded.recent_sessions,
+             recent_messages = excluded.recent_messages,
              updated_at = excluded.updated_at`,
-      [userId, personaId, summary, JSON.stringify(recentSessions || []), updatedAt],
+      [userId, personaId, summary, JSON.stringify(safeSessions), JSON.stringify(safeMessages), updatedAt],
     );
   } else {
     const all = readJsonFile(MEMORY_FILE, {});
@@ -186,12 +335,13 @@ export async function saveMemory(userId, personaId, { summary, recentSessions })
       userId,
       personaId,
       summary,
-      recentSessions: recentSessions || [],
+      recentSessions: safeSessions,
+      recentMessages: safeMessages,
       updatedAt,
     };
     writeJsonFile(MEMORY_FILE, all);
   }
-  return { userId, personaId, summary, recentSessions: recentSessions || [], updatedAt };
+  return { userId, personaId, summary, recentSessions: safeSessions, recentMessages: safeMessages, updatedAt };
 }
 
 export async function deleteMemory(userId, personaId) {
@@ -200,11 +350,257 @@ export async function deleteMemory(userId, personaId) {
       userId,
       personaId,
     ]);
+    await pool.query('delete from call_transcripts where user_id = $1 and persona_id = $2', [
+      userId,
+      personaId,
+    ]);
     return;
   }
   const all = readJsonFile(MEMORY_FILE, {});
   delete all[`${userId}::${personaId}`];
   writeJsonFile(MEMORY_FILE, all);
+
+  const txAll = readJsonFile(TRANSCRIPTS_FILE, []);
+  writeJsonFile(
+    TRANSCRIPTS_FILE,
+    txAll.filter((r) => !(r.userId === userId && r.personaId === personaId)),
+  );
+}
+
+// ---------- Full Call Transcript Archive & pgvector Semantic Search ----------
+
+export function isPgVectorEnabled() {
+  return pgVectorEnabled;
+}
+
+export async function generateEmbedding(text) {
+  const clean = String(text || '').trim().slice(0, 8000);
+  if (!clean) return null;
+  const candidates = await getRotatedCandidates('gemini');
+  for (const candidate of candidates) {
+    try {
+      const resp = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${EMBED_MODEL}:embedContent?key=${encodeURIComponent(candidate.apiKey)}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            model: `models/${EMBED_MODEL}`,
+            content: { parts: [{ text: clean }] },
+            outputDimensionality: 768,
+          }),
+        },
+      );
+      if (!resp.ok) {
+        const errText = await resp.text();
+        if (resp.status === 429 || errText.toLowerCase().includes('quota')) {
+          await markKeyCooldown(candidate, errText, 60_000);
+        }
+        continue;
+      }
+      await markKeyUsed(candidate);
+      const data = await resp.json();
+      const values = data?.embedding?.values;
+      if (Array.isArray(values) && values.length === 768) {
+        return values;
+      }
+    } catch {
+      // try next key candidate
+    }
+  }
+  return null;
+}
+
+function toVectorLiteral(vec) {
+  return `[${vec.map((n) => Number(n).toFixed(6)).join(',')}]`;
+}
+
+export async function upsertCallTranscript({ id, userId, personaId, sessionDate, summary, transcript }) {
+  const sessionId = id || crypto.randomUUID();
+  const updatedAt = new Date().toISOString();
+  const safeTranscript = Array.isArray(transcript) ? transcript : [];
+
+  if (pool) {
+    await pool.query(
+      `insert into call_transcripts (id, user_id, persona_id, session_date, summary, transcript, created_at, updated_at)
+       values ($1, $2, $3, $4, $5, $6::jsonb, $7, $7)
+       on conflict (id) do update
+         set session_date = excluded.session_date,
+             summary = excluded.summary,
+             transcript = excluded.transcript,
+             updated_at = excluded.updated_at`,
+      [sessionId, userId, personaId, sessionDate, summary || '', JSON.stringify(safeTranscript), updatedAt],
+    );
+  } else {
+    const all = readJsonFile(TRANSCRIPTS_FILE, []);
+    const idx = all.findIndex((r) => r.id === sessionId);
+    const rec = {
+      id: sessionId,
+      userId,
+      personaId,
+      sessionDate,
+      summary: summary || '',
+      transcript: safeTranscript,
+      createdAt: idx >= 0 ? all[idx].createdAt : updatedAt,
+      updatedAt,
+    };
+    if (idx >= 0) all[idx] = rec;
+    else all.unshift(rec);
+    writeJsonFile(TRANSCRIPTS_FILE, all.slice(0, 200));
+  }
+
+  return { id: sessionId, userId, personaId, sessionDate, summary: summary || '', updatedAt };
+}
+
+export async function setTranscriptEmbedding(id, embedding) {
+  if (!pool || !pgVectorEnabled || !Array.isArray(embedding) || embedding.length !== 768) return false;
+  await pool.query('update call_transcripts set embedding = $2::vector where id = $1', [
+    id,
+    toVectorLiteral(embedding),
+  ]);
+  return true;
+}
+
+export async function listCallTranscripts(userId, personaId, limit = 20) {
+  if (pool) {
+    const { rows } = await pool.query(
+      `select id, user_id, persona_id, session_date, summary, transcript, updated_at, (embedding is not null) as indexed
+       from call_transcripts
+       where user_id = $1 and persona_id = $2
+       order by updated_at desc
+       limit $3`,
+      [userId, personaId, Math.min(50, Math.max(1, limit))],
+    );
+    return rows.map((r) => ({
+      id: r.id,
+      userId: r.user_id,
+      personaId: r.persona_id,
+      sessionDate: r.session_date,
+      summary: r.summary || '',
+      transcript: Array.isArray(r.transcript) ? r.transcript : [],
+      messageCount: Array.isArray(r.transcript) ? r.transcript.length : 0,
+      indexed: Boolean(r.indexed),
+      updatedAt: r.updated_at,
+    }));
+  }
+  const all = readJsonFile(TRANSCRIPTS_FILE, []);
+  return all
+    .filter((r) => r.userId === userId && r.personaId === personaId)
+    .sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime())
+    .slice(0, limit)
+    .map((r) => ({
+      ...r,
+      messageCount: Array.isArray(r.transcript) ? r.transcript.length : 0,
+      indexed: false,
+    }));
+}
+
+function buildExcerpt(transcript, query, maxLines = 6) {
+  if (!Array.isArray(transcript) || transcript.length === 0) return '';
+  const terms = String(query || '')
+    .toLowerCase()
+    .split(/\s+/)
+    .filter((w) => w.length >= 2);
+  let bestIdx = 0;
+  let bestScore = -1;
+  for (let i = 0; i < transcript.length; i++) {
+    const text = String(transcript[i]?.text || '').toLowerCase();
+    let score = 0;
+    for (const term of terms) {
+      if (text.includes(term)) score += 1;
+    }
+    if (score > bestScore) {
+      bestScore = score;
+      bestIdx = i;
+    }
+  }
+  const start = Math.max(0, bestIdx - 2);
+  const end = Math.min(transcript.length, start + maxLines);
+  return transcript
+    .slice(start, end)
+    .map((m) => `${m.name || (m.speaker === 'ai' ? 'Giáo viên' : 'Học sinh')}: ${m.text}`)
+    .join('\n');
+}
+
+export async function searchCallTranscripts(userId, personaId, query, limit = 3) {
+  const cleanQuery = String(query || '').trim();
+  if (!cleanQuery) return { mode: 'empty', results: [] };
+  const safeLimit = Math.min(8, Math.max(1, limit));
+
+  if (pool && pgVectorEnabled) {
+    const vec = await generateEmbedding(cleanQuery);
+    if (vec) {
+      const vecLit = toVectorLiteral(vec);
+      const { rows } = await pool.query(
+        `select id, session_date, summary, transcript, updated_at,
+                (1 - (embedding <=> $3::vector)) as similarity
+         from call_transcripts
+         where user_id = $1 and persona_id = $2 and embedding is not null
+         order by embedding <=> $3::vector asc
+         limit $4`,
+        [userId, personaId, vecLit, safeLimit],
+      );
+      if (rows.length > 0) {
+        return {
+          mode: 'pgvector',
+          results: rows.map((r) => ({
+            id: r.id,
+            sessionDate: r.session_date,
+            summary: r.summary || '',
+            similarity: Number(Number(r.similarity || 0).toFixed(3)),
+            excerpt: buildExcerpt(r.transcript, cleanQuery),
+            updatedAt: r.updated_at,
+          })),
+        };
+      }
+    }
+  }
+
+  // Fallback: SQL ILIKE or JSON substring search
+  if (pool) {
+    const pattern = `%${cleanQuery}%`;
+    const { rows } = await pool.query(
+      `select id, session_date, summary, transcript, updated_at
+       from call_transcripts
+       where user_id = $1 and persona_id = $2
+         and (summary ilike $3 or transcript::text ilike $3)
+       order by updated_at desc
+       limit $4`,
+      [userId, personaId, pattern, safeLimit],
+    );
+    return {
+      mode: 'text',
+      results: rows.map((r) => ({
+        id: r.id,
+        sessionDate: r.session_date,
+        summary: r.summary || '',
+        similarity: null,
+        excerpt: buildExcerpt(r.transcript, cleanQuery),
+        updatedAt: r.updated_at,
+      })),
+    };
+  }
+
+  const all = readJsonFile(TRANSCRIPTS_FILE, []);
+  const q = cleanQuery.toLowerCase();
+  const hits = all
+    .filter((r) => r.userId === userId && r.personaId === personaId)
+    .filter((r) => {
+      const hay = `${r.summary || ''} ${JSON.stringify(r.transcript || [])}`.toLowerCase();
+      return hay.includes(q);
+    })
+    .slice(0, safeLimit);
+  return {
+    mode: 'text',
+    results: hits.map((r) => ({
+      id: r.id,
+      sessionDate: r.sessionDate,
+      summary: r.summary || '',
+      similarity: null,
+      excerpt: buildExcerpt(r.transcript, cleanQuery),
+      updatedAt: r.updatedAt,
+    })),
+  };
 }
 
 // ---------- Admin API Key Pool & Round-Robin Rotation ----------
