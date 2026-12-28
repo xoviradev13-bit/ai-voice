@@ -433,6 +433,9 @@ app.delete('/api/admin/keys/:id', async (req, res) => {
 // ---------- Avatar Session Route (with Simli multi-key rotation) ----------
 
 app.post('/api/avatar/session', async (req, res) => {
+  const user = await resolveUser(req);
+  if (!user) return res.status(401).json({ error: 'Vui lòng đăng nhập để sử dụng tính năng này.' });
+
   const provider = (req.body?.provider || AVATAR_PROVIDER || 'none').toLowerCase();
   const faceId = req.body?.faceId || process.env.SIMLI_FACE_ID || '';
 
@@ -563,6 +566,13 @@ wss.on('connection', (clientWs, req) => {
 
       // Resolve user from cookie headers so memory is scoped accurately per student
       const user = await resolveUser(req);
+      if (!user) {
+        safeSend({
+          type: 'error',
+          message: 'Vui lòng đăng nhập để bắt đầu cuộc gọi.',
+        });
+        return;
+      }
       if (user) {
         try {
           const [mem, profile] = await Promise.all([

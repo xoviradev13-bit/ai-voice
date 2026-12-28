@@ -104,6 +104,7 @@ export default function App() {
   const [facingMode, setFacingMode] = useState<'user' | 'environment'>('user');
   const micEnabledRef = useRef(true);
   const camEnabledRef = useRef(true);
+  const facingModeRef = useRef<'user' | 'environment'>('user');
   const [showTranscript, setShowTranscript] = useState(() =>
     typeof window !== 'undefined' ? window.innerWidth > 960 : true,
   );
@@ -336,7 +337,17 @@ export default function App() {
 
   useEffect(() => stopCall, [stopCall]);
 
+  const isAuthenticated = !authCaps.enabled || Boolean(currentUser && !currentUser.isLocalFallback);
+
+  const requireAuth = useCallback(() => {
+    if (isAuthenticated) return true;
+    setError('Vui lòng đăng nhập để bắt đầu học và sử dụng các tính năng.');
+    setAuthOpen(true);
+    return false;
+  }, [isAuthenticated]);
+
   const startCall = async () => {
+    if (!requireAuth()) return;
     const currentCallId = ++callIdRef.current;
     setError(null);
     setStatus('connecting');
@@ -471,15 +482,18 @@ export default function App() {
         };
       });
 
+      const videoConstraints =
+        facingMode === 'environment'
+          ? { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } }
+          : { facingMode: { ideal: 'user' }, width: { ideal: 640 }, height: { ideal: 480 } };
+
       const mediaPromise = navigator.mediaDevices.getUserMedia({
         audio: {
           echoCancellation: true,
           noiseSuppression: true,
           autoGainControl: true,
         },
-        video: camEnabled
-          ? { facingMode: { ideal: facingMode }, width: 640, height: 360 }
-          : false,
+        video: camEnabled ? videoConstraints : false,
       });
 
       const avatarPromise = (async () => {
@@ -650,32 +664,38 @@ export default function App() {
       processorRef.current = processor;
     }
 
-    // Send compact webcam frame every 2s when AI isn't speaking and socket isn't congested
+    // Send webcam frame every 2s when AI isn't speaking and socket isn't congested
+    // Use sharper resolution for rear camera so Gemini can read homework/text clearly
     const canvas = document.createElement('canvas');
     videoTimerRef.current = window.setInterval(() => {
       const video = localVideoRef.current;
+      const isRear = facingModeRef.current === 'environment';
+      const maxBuf = isRear ? 131072 : 32768;
       if (
         !camEnabledRef.current ||
         !video ||
         video.videoWidth === 0 ||
         ws.readyState !== WebSocket.OPEN ||
         aiSpeakingRef.current ||
-        ws.bufferedAmount > 32768
+        ws.bufferedAmount > maxBuf
       ) {
         return;
       }
-      canvas.width = 256;
-      canvas.height = 144;
+      const targetW = isRear ? 640 : 256;
+      const aspect = video.videoHeight > 0 ? video.videoHeight / video.videoWidth : 9 / 16;
+      canvas.width = targetW;
+      canvas.height = Math.round(targetW * aspect);
       const ctx = canvas.getContext('2d');
       if (!ctx) return;
       ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-      const dataUrl = canvas.toDataURL('image/jpeg', 0.45);
+      const dataUrl = canvas.toDataURL('image/jpeg', isRear ? 0.72 : 0.45);
       const base64 = dataUrl.split(',')[1];
       ws.send(JSON.stringify({ type: 'video', mimeType: 'image/jpeg', data: base64 }));
     }, 2000);
   };
 
   const sendText = () => {
+    if (!requireAuth()) return;
     const trimmed = textInput.trim();
     if (!trimmed) return;
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
@@ -689,6 +709,7 @@ export default function App() {
     const file = e.target.files?.[0];
     if (!file) return;
     e.target.value = '';
+    if (!requireAuth()) return;
     try {
       const { dataUrl, base64 } = await fileToCompressedJpeg(file, 1024);
       const caption = textInput.trim() || 'Em gửi thầy/cô xem ảnh này ạ!';
@@ -771,8 +792,12 @@ export default function App() {
     // If the call started with camera off, acquire a camera track now
     if (next) {
       try {
+        const resConstraints =
+          facingModeRef.current === 'environment'
+            ? { width: { ideal: 1280 }, height: { ideal: 720 } }
+            : { width: { ideal: 640 }, height: { ideal: 480 } };
         const camStream = await navigator.mediaDevices.getUserMedia({
-          video: { facingMode: { ideal: facingMode }, width: 640, height: 360 },
+          video: { facingMode: { ideal: facingModeRef.current }, ...resConstraints },
         });
         const newTrack = camStream.getVideoTracks()[0];
         if (newTrack) {
@@ -793,6 +818,7 @@ export default function App() {
     const nextFacing: 'user' | 'environment' = facingMode === 'user' ? 'environment' : 'user';
     const stream = mediaStreamRef.current;
     if (!stream || !camEnabledRef.current) {
+      facingModeRef.current = nextFacing;
       setFacingMode(nextFacing);
       return;
     }
@@ -806,10 +832,15 @@ export default function App() {
       t.stop();
     });
 
+    const sizeConstraints =
+      nextFacing === 'environment'
+        ? { width: { ideal: 1280 }, height: { ideal: 720 } }
+        : { width: { ideal: 640 }, height: { ideal: 480 } };
+
     const acquireCamera = async (): Promise<MediaStream> => {
       try {
         return await navigator.mediaDevices.getUserMedia({
-          video: { facingMode: { exact: nextFacing }, width: { ideal: 640 }, height: { ideal: 360 } },
+          video: { facingMode: { exact: nextFacing }, ...sizeConstraints },
         });
       } catch {
         // Fallback: pick another videoinput device (e.g. back lens or secondary webcam)
@@ -824,12 +855,12 @@ export default function App() {
 
         if (other?.deviceId) {
           return navigator.mediaDevices.getUserMedia({
-            video: { deviceId: { exact: other.deviceId }, width: { ideal: 640 }, height: { ideal: 360 } },
+            video: { deviceId: { exact: other.deviceId }, ...sizeConstraints },
           });
         }
 
         return navigator.mediaDevices.getUserMedia({
-          video: { facingMode: { ideal: nextFacing }, width: { ideal: 640 }, height: { ideal: 360 } },
+          video: { facingMode: { ideal: nextFacing }, ...sizeConstraints },
         });
       }
     };
@@ -840,7 +871,10 @@ export default function App() {
       if (!newTrack) throw new Error('Không tìm thấy camera khác.');
 
       const actualFacing = newTrack.getSettings?.().facingMode;
-      setFacingMode(actualFacing === 'environment' || actualFacing === 'user' ? actualFacing : nextFacing);
+      const resolvedFacing =
+        actualFacing === 'environment' || actualFacing === 'user' ? actualFacing : nextFacing;
+      facingModeRef.current = resolvedFacing;
+      setFacingMode(resolvedFacing);
 
       const nextStream = new MediaStream([...audioTracks, newTrack]);
       mediaStreamRef.current = nextStream;
@@ -853,7 +887,7 @@ export default function App() {
       // Re-open default camera so the user isn't left with a blank frame
       try {
         const fallback = await navigator.mediaDevices.getUserMedia({
-          video: { width: { ideal: 640 }, height: { ideal: 360 } },
+          video: { width: { ideal: 1280 }, height: { ideal: 720 } },
         });
         const fbTrack = fallback.getVideoTracks()[0];
         if (fbTrack) {
